@@ -301,6 +301,30 @@ class ADJGradTest(tf.test.TestCase, parameterized.TestCase):
 
         self.assertAllClose(out, np.array([[-1.18392, 0.43281]]), atol=1e-3)
 
+    @parameterized.parameters(1, 16)
+    def test_adj_grad_scaled_fsim(self, scale):
+        """Check the chain rule for FSim at fixed physical angles."""
+        a, b = cirq.LineQubit.range(2)
+        t = sympy.Symbol('t')
+        circuits = [
+            cirq.Circuit(cirq.X(a),
+                         cirq.FSimGate(scale * t, 0.0)(a, b)),
+            cirq.Circuit(cirq.H(a), cirq.X(b),
+                         cirq.FSimGate(0.0, -scale * t)(a, b))
+        ]
+        ops = [[cirq.Z(a)], [cirq.X(a)]]
+        values = tf.constant([[0.5 / scale], [0.5 / scale]])
+
+        out = tfq_adj_grad_op.tfq_adj_grad(util.convert_to_tensor(circuits),
+                                           tf.constant(['t']), values,
+                                           util.convert_to_tensor(ops),
+                                           tf.ones([2, 1]))
+
+        # On |10>, <Z(a)> = -cos(2 * scale * t).
+        # On |+1>, <X(a)> = cos(-scale * t).
+        expected = scale * np.array([[2 * np.sin(1.0)], [-np.sin(0.5)]])
+        self.assertAllClose(out, expected, atol=1e-4)
+
     def test_calculate_adj_grad_simple_case2(self):
         """Make sure the adjoint gradient works on another simple input case."""
         n_qubits = 2
