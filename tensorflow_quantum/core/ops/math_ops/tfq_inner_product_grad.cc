@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -351,15 +353,50 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
     using Simulator = qsim::Simulator<const qsim::SequentialFor&>;
     using StateSpace = Simulator::StateSpace;
 
-    const int output_dim_internal_size = other_fused_circuits[0].size();
-    const int num_params = output_tensor->dimension(1);
-    std::vector<absl::Mutex> locks(fused_circuits.size());
+    constexpr size_t kNumLockStripes = 64;
+    static_assert((kNumLockStripes & (kNumLockStripes - 1)) == 0,
+                  "kNumLockStripes must be a power of two.");
+    struct alignas(64) PaddedMutex {
+      absl::Mutex mu;
+    };
+    std::array<PaddedMutex, kNumLockStripes> locks;
+
+    const int64_t output_dim_internal_size = other_fused_circuits[0].size();
+    const int64_t num_params = output_tensor->dimension(1);
+    const int64_t total_items =
+        static_cast<int64_t>(fused_circuits.size()) * output_dim_internal_size;
 
     auto DoWork = [&](int64_t start, int64_t end) {
-      int64_t old_batch_index = -2;
+      int64_t old_batch_index = -1;
+      bool row_is_owned = true;
       int64_t cur_batch_index = -1;
       uint64_t largest_nq = 1;
       int64_t cur_internal_index;
+      std::vector<std::complex<float>> local_grad;
+      std::vector<uint8_t> is_touched;
+      std::vector<int> touched_locs;
+      std::complex<float>* grad_row = nullptr;
+
+      auto flush_boundary_grad = [&]() {
+        if (touched_locs.empty()) {
+          return;
+        }
+        {
+          const size_t stripe =
+              static_cast<size_t>(old_batch_index) & (kNumLockStripes - 1);
+          absl::MutexLock lock_guard(&locks[stripe].mu);
+          std::complex<float>* const out_row =
+              output_tensor->data() + old_batch_index * num_params;
+          for (int loc : touched_locs) {
+            out_row[loc] += local_grad[loc];
+          }
+        }
+        for (int loc : touched_locs) {
+          local_grad[loc] = {0.0f, 0.0f};
+          is_touched[loc] = 0;
+        }
+        touched_locs.clear();
+      };
 
       Simulator sim = Simulator(tfq_for);
       StateSpace ss = StateSpace(tfq_for);
@@ -374,6 +411,24 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
         const uint64_t nq = num_qubits[cur_batch_index];
 
         if (cur_batch_index != old_batch_index) {
+          if (old_batch_index >= 0 && !row_is_owned) {
+            flush_boundary_grad();
+          }
+          // ParallelFor assigns disjoint contiguous [start, end) ranges. A row
+          // wholly contained in [start, end) has no concurrent writers and can
+          // accumulate directly into output_tensor without locking.
+          row_is_owned =
+              (cur_batch_index * output_dim_internal_size >= start) &&
+              ((cur_batch_index + 1) * output_dim_internal_size <= end);
+          if (row_is_owned) {
+            grad_row = output_tensor->data() + cur_batch_index * num_params;
+          } else {
+            if (local_grad.empty()) {
+              local_grad.assign(num_params, {0.0f, 0.0f});
+              is_touched.assign(num_params, 0);
+            }
+            grad_row = local_grad.data();
+          }
           // We've run into a new state vector we must compute.
           // Only compute a new state vector when we have to.
           if (nq > largest_nq) {
@@ -401,9 +456,6 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
         }
         // now sv is |psi>, scratch is |phi>
         // Start adjoint differentiation.
-        // Accumulate gradients into a thread-local vector for this item to
-        // avoid fine-grained lock contention during inner product calculation.
-        std::vector<std::complex<float>> local_grad(num_params, {0.0f, 0.0f});
         ss.Copy(sv, sv_adj);
         for (int l = partial_fused_circuits[cur_batch_index].size() - 1; l >= 0;
              l--) {
@@ -461,27 +513,28 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
             // parameter-shift we need to apply a single `gradient_gate`
             // per a symbol.
             std::complex<double> result = ss.InnerProduct(scratch2, scratch);
-            local_grad[loc] +=
+            if (!row_is_owned && !is_touched[loc]) {
+              is_touched[loc] = 1;
+              touched_locs.push_back(loc);
+            }
+            grad_row[loc] +=
                 (downstream_grads[cur_batch_index][cur_internal_index] *
                  std::complex<float>(static_cast<float>(result.real()),
                                      static_cast<float>(result.imag())));
           }
           ApplyGateDagger(sim, cur_gate, scratch);
         }
-        {
-          absl::MutexLock lock_guard(&locks[cur_batch_index]);
-          for (int loc = 0; loc < num_params; loc++) {
-            (*output_tensor)(cur_batch_index, loc) += local_grad[loc];
-          }
-        }
         old_batch_index = cur_batch_index;
+      }
+      if (old_batch_index >= 0 && !row_is_owned) {
+        flush_boundary_grad();
       }
     };
 
     const int64_t num_cycles =
         200 * (int64_t(1) << static_cast<int64_t>(max_num_qubits));
     context->device()->tensorflow_cpu_worker_threads()->workers->ParallelFor(
-        fused_circuits.size() * output_dim_internal_size, num_cycles, DoWork);
+        total_items, num_cycles, DoWork);
   }
 };
 

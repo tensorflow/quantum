@@ -24,6 +24,7 @@ sys.path = NEW_PATH
 import copy
 import numpy as np
 from absl.testing import parameterized
+import sympy
 import tensorflow as tf
 import cirq
 
@@ -422,6 +423,175 @@ class InnerProductAdjGradTest(tf.test.TestCase, parameterized.TestCase):
                 util.convert_to_tensor(circuit_batch), ['alpha', 'alpha'],
                 np.zeros((batch_size, 2)), util.convert_to_tensor(other_batch),
                 np.ones((batch_size, 1)))
+
+    @parameterized.parameters([
+        {
+            'batch_size': 2,
+            'inner_dim_size': 64,
+            'n_qubits': 6,
+            'n_params': 64,
+        },
+        {
+            'batch_size': 12,
+            'inner_dim_size': 16,
+            'n_qubits': 6,
+            'n_params': 128,
+        },
+        {
+            'batch_size': 24,
+            'inner_dim_size': 5,
+            'n_qubits': 4,
+            'n_params': 64,
+        },
+        {
+            'batch_size': 32,
+            'inner_dim_size': 1,
+            'n_qubits': 6,
+            'n_params': 64,
+        },
+    ])
+    def test_compute_small_matches_compute_large_sharded(
+            self, batch_size, inner_dim_size, n_qubits, n_params):
+        """Verifies ComputeSmall matches ComputeLarge across split rows."""
+        rng = np.random.default_rng(42)
+        all_symbols = [f's_{i}' for i in range(n_params)]
+        active_indices = [0, 1, n_params // 2, n_params - 1]
+        active_syms = [sympy.Symbol(all_symbols[idx]) for idx in active_indices]
+        qubits = cirq.LineQubit.range(n_qubits)
+
+        circuit_batch = []
+        for b in range(batch_size):
+            ops = [cirq.H(q) for q in qubits]
+            for g, sym in enumerate(active_syms + [active_syms[0]]):
+                q = qubits[(b + g) % n_qubits]
+                ops.append(cirq.ry(sym)(q))
+                ops.append(cirq.CNOT(q, qubits[(b + g + 1) % n_qubits]))
+            circuit_batch.append(cirq.Circuit(ops))
+
+        other_batch = []
+        for b in range(batch_size):
+            row = []
+            for m in range(inner_dim_size):
+                angles = rng.uniform(-np.pi, np.pi, size=n_qubits)
+                ops = [
+                    cirq.ry(float(angles[qi]))(q) for qi, q in enumerate(qubits)
+                ]
+                ops.append(
+                    cirq.CNOT(qubits[m % n_qubits], qubits[(m + 1) % n_qubits]))
+                row.append(cirq.Circuit(ops))
+            other_batch.append(row)
+
+        symbol_values = rng.uniform(-np.pi, np.pi,
+                                    size=(batch_size,
+                                          n_params)).astype(np.float32)
+        prev_grad = rng.uniform(-1.0, 1.0,
+                                size=(batch_size,
+                                      inner_dim_size)).astype(np.float32)
+        programs = util.convert_to_tensor(circuit_batch)
+        other_programs = util.convert_to_tensor(other_batch)
+        symbol_names_t = tf.convert_to_tensor(all_symbols,
+                                              dtype=tf.dtypes.string)
+
+        batched = inner_product_op._inner_product_grad(programs, symbol_names_t,
+                                                       symbol_values,
+                                                       other_programs,
+                                                       prev_grad)
+        expected_rows = [
+            inner_product_op._inner_product_grad(programs[i:i + 1],
+                                                 symbol_names_t,
+                                                 symbol_values[i:i + 1],
+                                                 other_programs[i:i + 1],
+                                                 prev_grad[i:i + 1])[0]
+            for i in range(batch_size)
+        ]
+        self.assertAllClose(batched,
+                            np.stack(expected_rows, axis=0),
+                            atol=1e-4,
+                            rtol=1e-4)
+
+        inactive_mask = np.ones(n_params, dtype=bool)
+        inactive_mask[active_indices] = False
+        self.assertAllClose(batched.numpy()[:, inactive_mask],
+                            np.zeros((batch_size, int(inactive_mask.sum())),
+                                     dtype=np.complex64),
+                            atol=0.0,
+                            rtol=0.0)
+
+    def test_compute_small_mixed_empty_and_parameterized(self):
+        """Verifies mixed empty and parameterized circuits in ComputeSmall."""
+        rng = np.random.default_rng(7)
+        n_params = 64
+        inner_dim_size = 32
+        n_qubits = 4
+        all_symbols = [f's_{i}' for i in range(n_params)]
+        active_indices = [0, 1, n_params // 2, n_params - 1]
+        active_syms = [sympy.Symbol(all_symbols[idx]) for idx in active_indices]
+        qubits = cirq.LineQubit.range(n_qubits)
+
+        param_circuits = []
+        for b in range(2):
+            ops = [cirq.H(q) for q in qubits]
+            for g, sym in enumerate(active_syms + [active_syms[0]]):
+                q = qubits[(b + g) % n_qubits]
+                ops.append(cirq.ry(sym)(q))
+                ops.append(cirq.CNOT(q, qubits[(b + g + 1) % n_qubits]))
+            param_circuits.append(cirq.Circuit(ops))
+
+        circuits = [
+            cirq.Circuit(), param_circuits[0],
+            cirq.Circuit(), param_circuits[1]
+        ]
+        other_batch = []
+        for row_idx in range(4):
+            if row_idx in (0, 2):
+                other_batch.append(
+                    [cirq.Circuit() for _ in range(inner_dim_size)])
+            else:
+                row = []
+                for m in range(inner_dim_size):
+                    angles = rng.uniform(-np.pi, np.pi, size=n_qubits)
+                    ops = [
+                        cirq.ry(float(angles[qi]))(q)
+                        for qi, q in enumerate(qubits)
+                    ]
+                    ops.append(
+                        cirq.CNOT(qubits[m % n_qubits],
+                                  qubits[(m + 1) % n_qubits]))
+                    row.append(cirq.Circuit(ops))
+                other_batch.append(row)
+
+        symbol_values = rng.uniform(-np.pi, np.pi,
+                                    size=(4, n_params)).astype(np.float32)
+        prev_grad = rng.uniform(-1.0, 1.0,
+                                size=(4, inner_dim_size)).astype(np.float32)
+
+        programs = util.convert_to_tensor(circuits)
+        other_programs = util.convert_to_tensor(other_batch)
+        symbol_names_t = tf.convert_to_tensor(all_symbols,
+                                              dtype=tf.dtypes.string)
+
+        batched = inner_product_op._inner_product_grad(programs, symbol_names_t,
+                                                       symbol_values,
+                                                       other_programs,
+                                                       prev_grad)
+        self.assertAllClose(batched[0],
+                            np.zeros(n_params, dtype=np.complex64),
+                            atol=0.0,
+                            rtol=0.0)
+        self.assertAllClose(batched[2],
+                            np.zeros(n_params, dtype=np.complex64),
+                            atol=0.0,
+                            rtol=0.0)
+        for row_idx in (1, 3):
+            expected = inner_product_op._inner_product_grad(
+                programs[row_idx:row_idx + 1], symbol_names_t,
+                symbol_values[row_idx:row_idx + 1],
+                other_programs[row_idx:row_idx + 1],
+                prev_grad[row_idx:row_idx + 1])[0]
+            self.assertAllClose(batched[row_idx],
+                                expected,
+                                atol=1e-4,
+                                rtol=1e-4)
 
 
 class InnerProductGradEmptyBatchTest(tf.test.TestCase, parameterized.TestCase):
