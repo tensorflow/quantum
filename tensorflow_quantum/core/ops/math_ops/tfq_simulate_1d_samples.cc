@@ -159,7 +159,7 @@ class TfqSimulateMPS1DSamplesOp : public tensorflow::OpKernel {
     auto DoWork = [&](int64_t start, int64_t end) {
       uint64_t largest_nq = 1;
       // Note: ForArgs in MPSSimulator and MPSStateState are currently unused.
-      // So, this 1 is a dummy for qsim::For.
+      // So, this 1 is a placeholder for qsim::For.
       Simulator sim = Simulator(1);
       StateSpace ss = StateSpace(1);
       auto sv = ss.Create(largest_nq, bond_dim_);

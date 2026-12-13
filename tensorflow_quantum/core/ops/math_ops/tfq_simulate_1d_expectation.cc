@@ -173,7 +173,7 @@ class TfqSimulateMPS1DExpectationOp : public tensorflow::OpKernel {
       int64_t cur_op_index;
 
       // Note: ForArgs in MPSSimulator and MPSStateState are currently unused.
-      // So, this 1 is a dummy for qsim::For.
+      // So, this 1 is a placeholder for qsim::For.
       Simulator sim = Simulator(1);
       StateSpace ss = StateSpace(1);
       auto sv = ss.Create(largest_nq, bond_dim_);
