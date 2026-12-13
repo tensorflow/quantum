@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -133,12 +134,18 @@ inline Status ParseProtoControls(const Operation& op,
                                  const unsigned int num_qubits,
                                  std::vector<unsigned int>* control_qubits,
                                  std::vector<unsigned int>* control_values) {
-  absl::string_view control_str =
-      op.args().at("control_qubits").arg_value().string_value();
-  absl::string_view control_v_str =
-      op.args().at("control_values").arg_value().string_value();
+  absl::string_view control_str;
+  const auto cq_it = op.args().find("control_qubits");
+  if (cq_it != op.args().end()) {
+    control_str = cq_it->second.arg_value().string_value();
+  }
+  absl::string_view control_v_str;
+  const auto cv_it = op.args().find("control_values");
+  if (cv_it != op.args().end()) {
+    control_v_str = cv_it->second.arg_value().string_value();
+  }
 
-  if (control_str == "" && control_v_str == "") {
+  if (control_str.empty() && control_v_str.empty()) {
     // empty default value set in serializer.py
     return ::tensorflow::Status();
   }
@@ -193,6 +200,16 @@ inline Status OptionalInsertControls(const Operation& op,
   }
   if (control_qubits.empty()) {
     return ::tensorflow::Status();
+  }
+  // qsim::MakeControlledGate accumulates gate.cmask using `(val & 1) << i`
+  // on `unsigned int`, which invokes undefined behavior for i >= width.
+  constexpr size_t kMaxControlQubits =
+      std::min<size_t>(std::numeric_limits<unsigned int>::digits, 64);
+  if (control_qubits.size() > kMaxControlQubits) {
+    return Status(
+        absl::StatusCode::kInvalidArgument,
+        absl::StrCat("Controlled gate supports at most ", kMaxControlQubits,
+                     " control qubits, got ", control_qubits.size(), "."));
   }
   // qsim's index arithmetic assumes that the control qubits of a gate are
   // distinct from each other and from its target qubits.
