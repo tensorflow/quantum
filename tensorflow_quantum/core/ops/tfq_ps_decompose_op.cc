@@ -14,7 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cmath>
+#include <limits>
 #include <string>
+#include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -33,6 +35,7 @@ namespace tfq {
 using ::tensorflow::Status;
 using ::tensorflow::Tensor;
 using ::tfq::proto::Arg;
+using ::tfq::proto::ArgValue;
 using ::tfq::proto::Circuit;
 using ::tfq::proto::Moment;
 using ::tfq::proto::Operation;
@@ -115,15 +118,25 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
                 // parameterized.
                 num_extra_moments = 5;
                 Operation new_op;
+                Operation xx_op;
+                Operation yy_op;
+                Status status = getOpForISP(cur_op, "XXP", *exponent, &xx_op);
+                if (TF_PREDICT_FALSE(!status.ok())) {
+                  record_error(status);
+                  return;
+                }
+                status = getOpForISP(cur_op, "YYP", *exponent, &yy_op);
+                if (TF_PREDICT_FALSE(!status.ok())) {
+                  record_error(status);
+                  return;
+                }
 
                 new_op = getOpForPISP(cur_op, 0, 0);
                 cur_moment.mutable_operations()->at(k) = new_op;
                 new_op = getOpForPISP(cur_op, 1, 1);
                 *temp_moment_list[0].add_operations() = new_op;
-                new_op = getOpForISP(cur_op, "XXP", exponent->symbol());
-                *temp_moment_list[1].add_operations() = new_op;
-                new_op = getOpForISP(cur_op, "YYP", exponent->symbol());
-                *temp_moment_list[2].add_operations() = new_op;
+                *temp_moment_list[1].add_operations() = std::move(xx_op);
+                *temp_moment_list[2].add_operations() = std::move(yy_op);
                 new_op = getOpForPISP(cur_op, 1, 0);
                 *temp_moment_list[3].add_operations() = new_op;
                 new_op = getOpForPISP(cur_op, 0, 1);
@@ -138,11 +151,20 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
               if (exponent->arg_case() == Arg::ArgCase::kSymbol) {
                 // Decompose cirq.ISwapPowGate only if it is parameterized.
                 if (num_extra_moments == 0) num_extra_moments = 1;
-                Operation new_op;
-                new_op = getOpForISP(cur_op, "XXP", exponent->symbol());
-                cur_moment.mutable_operations()->at(k) = new_op;
-                new_op = getOpForISP(cur_op, "YYP", exponent->symbol());
-                *temp_moment_list[0].add_operations() = new_op;
+                Operation xx_op;
+                Operation yy_op;
+                Status status = getOpForISP(cur_op, "XXP", *exponent, &xx_op);
+                if (TF_PREDICT_FALSE(!status.ok())) {
+                  record_error(status);
+                  return;
+                }
+                status = getOpForISP(cur_op, "YYP", *exponent, &yy_op);
+                if (TF_PREDICT_FALSE(!status.ok())) {
+                  record_error(status);
+                  return;
+                }
+                cur_moment.mutable_operations()->at(k) = std::move(xx_op);
+                *temp_moment_list[0].add_operations() = std::move(yy_op);
               }
             } else if (cur_op.gate().id() == "PXP") {
               const Arg *exponent = nullptr;
@@ -208,31 +230,119 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
   }
 
  private:
+  static Status getArgDoubleValue(const Arg &arg, absl::string_view key,
+                                  double *out) {
+    if (TF_PREDICT_FALSE(arg.arg_case() != Arg::ArgCase::kArgValue)) {
+      return tensorflow::errors::InvalidArgument(
+          absl::StrCat("Expected numeric arg value for ", key, "."));
+    }
+    const auto &val = arg.arg_value();
+    switch (val.arg_value_case()) {
+      case ArgValue::ArgValueCase::kFloatValue:
+        *out = static_cast<double>(val.float_value());
+        return ::tensorflow::Status();
+      case ArgValue::ArgValueCase::kDoubleValue:
+        *out = val.double_value();
+        return ::tensorflow::Status();
+      default:
+        return tensorflow::errors::InvalidArgument(
+            absl::StrCat("Expected float or double arg value for ", key, "."));
+    }
+  }
+
+  static Status narrowToFloat(double value, absl::string_view key, float *out) {
+    // Reject finite values outside float range to avoid UB on narrowing.
+    if (TF_PREDICT_FALSE(
+            std::isfinite(value) &&
+            std::fabs(value) >
+                static_cast<double>(std::numeric_limits<float>::max()))) {
+      return tensorflow::errors::InvalidArgument(
+          absl::StrCat("Numeric value for ", key, " overflows float range."));
+    }
+    float narrowed = static_cast<float>(value);
+    // Normalize -0.0f so zero values serialize consistently.
+    if (narrowed == 0.0f) {
+      narrowed = 0.0f;
+    }
+    *out = narrowed;
+    return ::tensorflow::Status();
+  }
+
   // Helper functions for decompositions of ISwapPowGate, PhasedX, FSIM,
   //  PhasedISwapPow.
-  Operation getOpForISP(Operation &cur_op, std::string id, std::string symbol) {
+  static Status getOpForISP(const Operation &cur_op, const std::string &id,
+                            const Arg &target_exponent, Operation *new_op) {
     // Step 1. parse the current op.
-    auto &cur_op_map = *cur_op.mutable_args();
-    float cur_exponent_scalar =
-        cur_op_map["exponent_scalar"].arg_value().float_value();
-    auto &cur_op_qubits = cur_op.qubits();
+    const auto &cur_op_map = cur_op.args();
+    const auto scalar_it = cur_op_map.find("exponent_scalar");
+    double cur_exponent_scalar = 1.0;
+    if (scalar_it != cur_op_map.end()) {
+      Status status = getArgDoubleValue(scalar_it->second, "exponent_scalar",
+                                        &cur_exponent_scalar);
+      if (TF_PREDICT_FALSE(!status.ok())) {
+        return status;
+      }
+    }
+    const auto &cur_op_qubits = cur_op.qubits();
     // Step 2. create a new op.
-    Operation new_op;
-    new_op.mutable_gate()->set_id(id);
+    new_op->Clear();
+    new_op->mutable_gate()->set_id(id);
     // Step 3. add global_shift, exponent_scalar, exponent.
-    auto &new_op_map = *new_op.mutable_args();
-    new_op_map["global_shift"].mutable_arg_value()->set_float_value(-0.5);
-    new_op_map["exponent_scalar"].mutable_arg_value()->set_float_value(
-        cur_exponent_scalar * -0.5);
-    new_op_map["exponent"].set_symbol(symbol);
+    auto &new_op_map = *new_op->mutable_args();
+    new_op_map["global_shift"].mutable_arg_value()->set_float_value(-0.5f);
+    switch (target_exponent.arg_case()) {
+      case Arg::ArgCase::kSymbol: {
+        if (TF_PREDICT_FALSE(target_exponent.symbol().empty())) {
+          return tensorflow::errors::InvalidArgument(
+              "Empty symbol name in arg: exponent.");
+        }
+        float scaled_scalar = 0.0f;
+        Status status = narrowToFloat(-0.5 * cur_exponent_scalar,
+                                      "exponent_scalar", &scaled_scalar);
+        if (TF_PREDICT_FALSE(!status.ok())) {
+          return status;
+        }
+        new_op_map["exponent_scalar"].mutable_arg_value()->set_float_value(
+            scaled_scalar);
+        new_op_map["exponent"].set_symbol(target_exponent.symbol());
+        break;
+      }
+      case Arg::ArgCase::kArgValue: {
+        double numeric_exp = 0.0;
+        Status status =
+            getArgDoubleValue(target_exponent, "exponent", &numeric_exp);
+        if (TF_PREDICT_FALSE(!status.ok())) {
+          return status;
+        }
+        // Fold any scalar multiplier from partial resolution into the numeric
+        // exponent in double precision before narrowing.
+        float scaled_exp = 0.0f;
+        status = narrowToFloat(-0.5 * cur_exponent_scalar * numeric_exp,
+                               "exponent", &scaled_exp);
+        if (TF_PREDICT_FALSE(!status.ok())) {
+          return status;
+        }
+        new_op_map["exponent_scalar"].mutable_arg_value()->set_float_value(
+            1.0f);
+        new_op_map["exponent"].mutable_arg_value()->set_float_value(scaled_exp);
+        break;
+      }
+      default:
+        return tensorflow::errors::InvalidArgument(
+            "Unsupported arg type for exponent in op.");
+    }
     // Copy over control metadata.
+    const auto cq_it = cur_op_map.find("control_qubits");
     new_op_map["control_qubits"].mutable_arg_value()->set_string_value(
-        cur_op_map["control_qubits"].arg_value().string_value());
+        (cq_it != cur_op_map.end()) ? cq_it->second.arg_value().string_value()
+                                    : "");
+    const auto cv_it = cur_op_map.find("control_values");
     new_op_map["control_values"].mutable_arg_value()->set_string_value(
-        cur_op_map["control_values"].arg_value().string_value());
+        (cv_it != cur_op_map.end()) ? cv_it->second.arg_value().string_value()
+                                    : "");
     // Step 4. add qubits.
-    *new_op.mutable_qubits() = {cur_op_qubits.begin(), cur_op_qubits.end()};
-    return new_op;
+    *new_op->mutable_qubits() = {cur_op_qubits.begin(), cur_op_qubits.end()};
+    return ::tensorflow::Status();
   }
 
   Operation getOpForPXP(Operation &cur_op, std::string id, std::string key,

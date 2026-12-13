@@ -15,6 +15,7 @@
 """Test for ParameterShift specific C++ ops."""
 # Remove PYTHONPATH collisions for protobuf.
 # pylint: disable=wrong-import-position
+import math
 import sys
 
 NEW_PATH = [x for x in sys.path if 'com_google_protobuf' not in x]
@@ -393,6 +394,322 @@ class PSDecomposeTest(tf.test.TestCase):
                                             f'Could not find arg: {key} in op'):
                     tfq_ps_util_ops.tfq_ps_decompose(
                         tf.constant([proto.SerializeToString()]))
+
+    def test_phased_iswap_numeric_exponent_symbolic_phase(self):
+        """Test PISP decomposition with numeric exponent and symbolic phase."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        beta = sympy.Symbol('beta')
+        test_cases = [
+            # Default exponent=1.0, unscaled symbol.
+            (cirq.PhasedISwapPowGate(phase_exponent=beta), 1.0),
+            # Fractional positive exponent.
+            (cirq.PhasedISwapPowGate(phase_exponent=beta, exponent=0.5), 0.5),
+            # Negative exponent.
+            (cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                     exponent=-0.75), -0.75),
+            # Zero exponent.
+            (cirq.PhasedISwapPowGate(phase_exponent=beta, exponent=0.0), 0.0),
+            # Exponent with magnitude > 1 and scaled symbolic phase_exponent.
+            (cirq.PhasedISwapPowGate(phase_exponent=0.73 * beta,
+                                     exponent=1.75), 1.75),
+        ]
+        for gate, expected_exp in test_cases:
+            circuit = cirq.Circuit(gate.on(q0, q1))
+            decomposed = util.from_tensor(
+                tfq_ps_util_ops.tfq_ps_decompose(
+                    util.convert_to_tensor([circuit])))[0]
+
+            # Ensure no spurious empty symbol is introduced.
+            self.assertEqual(cirq.parameter_names(decomposed), {'beta'})
+            self.assertLen(decomposed.moments, 6)
+
+            xx_op = decomposed.moments[2].operations[0]
+            yy_op = decomposed.moments[3].operations[0]
+            self.assertIsInstance(xx_op.gate, cirq.XXPowGate)
+            self.assertIsInstance(yy_op.gate, cirq.YYPowGate)
+            self.assertFalse(cirq.is_parameterized(xx_op))
+            self.assertFalse(cirq.is_parameterized(yy_op))
+            self.assertAllClose(xx_op.gate.exponent,
+                                -0.5 * expected_exp,
+                                atol=1e-5)
+            self.assertAllClose(yy_op.gate.exponent,
+                                -0.5 * expected_exp,
+                                atol=1e-5)
+            self.assertAllClose(xx_op.gate.global_shift, -0.5, atol=1e-5)
+            self.assertAllClose(yy_op.gate.global_shift, -0.5, atol=1e-5)
+
+            for moment in decomposed:
+                for gate_op in moment:
+                    if cirq.is_parameterized(gate_op.gate):
+                        self.assertTrue(
+                            hasattr(gate_op.gate, '_eigen_components'))
+                        self.assertEqual(len(gate_op.gate._eigen_components()),
+                                         2, gate_op.gate)
+
+            for beta_val in (-0.61, 0.0, 0.72):
+                resolver = {'beta': beta_val}
+                self.assertAllClose(
+                    cirq.unitary(cirq.resolve_parameters(circuit, resolver)),
+                    cirq.unitary(cirq.resolve_parameters(decomposed, resolver)),
+                    atol=1e-5)
+
+    def test_phased_iswap_mixed_and_non_parameterized(self):
+        """Test PISP with symbolic exponent, both symbolic, or both numeric."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        alpha = sympy.Symbol('alpha')
+        beta = sympy.Symbol('beta')
+
+        # Symbolic exponent with numeric phase_exponent.
+        circuit_sym_exp = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=0.37,
+                                    exponent=0.73 * alpha).on(q0, q1))
+        decomposed_sym_exp = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([circuit_sym_exp])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_sym_exp), {'alpha'})
+        self.assertLen(decomposed_sym_exp.moments, 6)
+        self.assertAllClose(cirq.unitary(
+            cirq.resolve_parameters(circuit_sym_exp, {'alpha': 0.41})),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed_sym_exp,
+                                                        {'alpha': 0.41})),
+                            atol=1e-5)
+
+        # Both symbolic with non-unit scalars.
+        circuit_both = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=-0.41 * beta,
+                                    exponent=0.73 * alpha).on(q0, q1))
+        decomposed_both = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([circuit_both])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_both),
+                         {'alpha', 'beta'})
+        self.assertLen(decomposed_both.moments, 6)
+        resolver = {'alpha': 0.41, 'beta': 0.63}
+        self.assertAllClose(
+            cirq.unitary(cirq.resolve_parameters(circuit_both, resolver)),
+            cirq.unitary(cirq.resolve_parameters(decomposed_both, resolver)),
+            atol=1e-5)
+
+        # Both numeric: gate must remain undecomposed.
+        circuit_const = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=0.37,
+                                    exponent=0.5).on(q0, q1))
+        decomposed_const = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([circuit_const])))[0]
+        self.assertLen(decomposed_const.moments, 1)
+        self.assertIsInstance(decomposed_const.moments[0].operations[0].gate,
+                              cirq.PhasedISwapPowGate)
+        self.assertAllClose(cirq.unitary(circuit_const),
+                            cirq.unitary(decomposed_const),
+                            atol=1e-5)
+
+    def test_phased_iswap_numeric_exponent_controlled(self):
+        """Test controlled PISP with numeric exponent and symbolic phase."""
+        q0, q1, c0 = cirq.GridQubit.rect(1, 3)
+        beta = sympy.Symbol('beta')
+        for control_val in (0, 1):
+            circuit = cirq.Circuit(
+                cirq.PhasedISwapPowGate(phase_exponent=0.73 * beta,
+                                        exponent=0.5).on(q0, q1).controlled_by(
+                                            c0, control_values=[control_val]))
+            decomposed = util.from_tensor(
+                tfq_ps_util_ops.tfq_ps_decompose(
+                    util.convert_to_tensor([circuit])))[0]
+            self.assertEqual(cirq.parameter_names(decomposed), {'beta'})
+            self.assertLen(decomposed.moments, 6)
+            for moment in decomposed:
+                op = moment.operations[0]
+                self.assertEqual(op.controls, (c0,))
+                self.assertEqual(op.control_values,
+                                 cirq.ProductOfSums([[control_val]]))
+            resolver = {'beta': 0.58}
+            self.assertAllClose(
+                cirq.unitary(cirq.resolve_parameters(circuit, resolver)),
+                cirq.unitary(cirq.resolve_parameters(decomposed, resolver)),
+                atol=1e-5)
+
+    def test_phased_iswap_numeric_exponent_proto_edge_cases(self):
+        """Test scaled kArgValue, double_value, and missing exponent_scalar."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        alpha = sympy.Symbol('alpha')
+        beta = sympy.Symbol('beta')
+
+        # 1. Partially resolved exponent with non-unit exponent_scalar
+        # (matches wire format produced by tfq.resolve_parameters).
+        orig = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.7 * alpha).on(q0, q1))
+        proto = serializer.serialize_circuit(orig)
+        op = proto.circuit.moments[0].operations[0]
+        op.args['exponent'].arg_value.float_value = 0.5
+        decomposed = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed), {'beta'})
+        expected = cirq.resolve_parameters(orig, {'alpha': 0.5, 'beta': 0.72})
+        self.assertAllClose(cirq.unitary(expected),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed,
+                                                        {'beta': 0.72})),
+                            atol=1e-5)
+
+        # 2. double_value encoding for numeric exponent and exponent_scalar.
+        proto_double = serializer.serialize_circuit(orig)
+        op_double = proto_double.circuit.moments[0].operations[0]
+        op_double.args['exponent'].arg_value.double_value = 0.5
+        op_double.args['exponent_scalar'].arg_value.double_value = 0.7
+        decomposed_double = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto_double.SerializeToString()])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_double), {'beta'})
+        self.assertAllClose(cirq.unitary(expected),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed_double,
+                                                        {'beta': 0.72})),
+                            atol=1e-5)
+
+        # 3. Missing exponent_scalar and control metadata default cleanly.
+        circuit_num = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.5).on(q0, q1))
+        proto_minimal = serializer.serialize_circuit(circuit_num)
+        op_minimal = proto_minimal.circuit.moments[0].operations[0]
+        del op_minimal.args['exponent_scalar']
+        del op_minimal.args['control_qubits']
+        del op_minimal.args['control_values']
+        decomposed_minimal = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto_minimal.SerializeToString()])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_minimal), {'beta'})
+        self.assertAllClose(cirq.unitary(
+            cirq.resolve_parameters(circuit_num, {'beta': 0.72})),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed_minimal,
+                                                        {'beta': 0.72})),
+                            atol=1e-5)
+
+        # 4. Zero exponent and zero exponent_scalar normalize -0.0 to +0.0.
+        circuit_zero = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.0).on(q0, q1))
+        raw_out_zero = tfq_ps_util_ops.tfq_ps_decompose(
+            util.convert_to_tensor([circuit_zero])).numpy()[0]
+        out_proto_zero = program_pb2.Program()
+        out_proto_zero.ParseFromString(raw_out_zero)
+        for moment_idx in (2, 3):
+            out_op = out_proto_zero.circuit.moments[moment_idx].operations[0]
+            val = out_op.args['exponent'].arg_value.float_value
+            self.assertEqual(val, 0.0)
+            self.assertEqual(math.copysign(1.0, val), 1.0)
+
+        proto_zero_scalar = serializer.serialize_circuit(orig)
+        op_zero_scalar = proto_zero_scalar.circuit.moments[0].operations[0]
+        op_zero_scalar.args['exponent_scalar'].arg_value.float_value = 0.0
+        raw_out_zero_scalar = tfq_ps_util_ops.tfq_ps_decompose(
+            tf.constant([proto_zero_scalar.SerializeToString()])).numpy()[0]
+        out_proto_zero_scalar = program_pb2.Program()
+        out_proto_zero_scalar.ParseFromString(raw_out_zero_scalar)
+        for moment_idx in (2, 3):
+            out_op = out_proto_zero_scalar.circuit.moments[
+                moment_idx].operations[0]
+            val = out_op.args['exponent_scalar'].arg_value.float_value
+            self.assertEqual(val, 0.0)
+            self.assertEqual(math.copysign(1.0, val), 1.0)
+
+    def test_phased_iswap_invalid_exponent_protos(self):
+        """Test malformed exponent and exponent_scalar args raise errors."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        alpha = sympy.Symbol('alpha')
+        beta = sympy.Symbol('beta')
+        base_num = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.5).on(q0, q1))
+        base_sym = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=alpha).on(q0, q1))
+
+        # Unset exponent arg (ARG_NOT_SET).
+        proto = serializer.serialize_circuit(base_num)
+        proto.circuit.moments[0].operations[0].args['exponent'].Clear()
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'Unsupported arg type for exponent'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # ArgFunction exponent (kFunc).
+        proto = serializer.serialize_circuit(base_num)
+        proto.circuit.moments[0].operations[0].args['exponent'].func.type = (
+            'add')
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'Unsupported arg type for exponent'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # Empty symbol name in exponent.
+        proto = serializer.serialize_circuit(base_sym)
+        proto.circuit.moments[0].operations[0].args['exponent'].symbol = ''
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'Empty symbol name in arg: exponent'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # Non-numeric kArgValue for exponent (string_value / bool_values).
+        proto = serializer.serialize_circuit(base_num)
+        proto.circuit.moments[0].operations[0].args[
+            'exponent'].arg_value.string_value = 'bad'
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'Expected float or double arg value'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # Non-numeric exponent_scalar (symbol or string_value).
+        proto = serializer.serialize_circuit(base_num)
+        proto.circuit.moments[0].operations[0].args[
+            'exponent_scalar'].symbol = 's'
+        with self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError,
+                'Expected numeric arg value for '
+                'exponent_scalar'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        proto = serializer.serialize_circuit(base_sym)
+        proto.circuit.moments[0].operations[0].args[
+            'exponent_scalar'].arg_value.string_value = 'bad'
+        with self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError,
+                'Expected float or double arg value for exponent_scalar'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # Finite double_value overflowing float range (exponent, scalar,
+        # and product).
+        proto = serializer.serialize_circuit(base_num)
+        proto.circuit.moments[0].operations[0].args[
+            'exponent'].arg_value.double_value = 1e300
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'overflows float range'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        proto = serializer.serialize_circuit(base_sym)
+        proto.circuit.moments[0].operations[0].args[
+            'exponent_scalar'].arg_value.double_value = 1e300
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'overflows float range'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        proto = serializer.serialize_circuit(base_num)
+        op = proto.circuit.moments[0].operations[0]
+        op.args['exponent'].arg_value.float_value = 10.0
+        op.args['exponent_scalar'].arg_value.float_value = 1e38
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'overflows float range'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
 
 
 class PSSymbolReplaceTest(tf.test.TestCase):

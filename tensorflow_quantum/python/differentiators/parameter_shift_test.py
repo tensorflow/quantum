@@ -30,6 +30,7 @@ import cirq
 from tensorflow_quantum.python import util
 from tensorflow_quantum.python.differentiators import parameter_shift
 from tensorflow_quantum.core.ops import circuit_execution_ops
+from tensorflow_quantum.core.ops import tfq_utility_ops
 
 
 def _simple_op_inputs():
@@ -201,6 +202,129 @@ class ParameterShiftTest(tf.test.TestCase, parameterized.TestCase):
                             test_batch_weights,
                             atol=1e-5)
         self.assertAllEqual(expected_batch_mapper, test_batch_mapper)
+
+    @parameterized.parameters([
+        {
+            'exponent': 1.0,
+            'phase_scale': 1.0,
+            'controlled': False,
+        },
+        {
+            'exponent': 0.5,
+            'phase_scale': 1.0,
+            'controlled': False,
+        },
+        {
+            'exponent': -0.75,
+            'phase_scale': 1.3,
+            'controlled': False,
+        },
+        {
+            'exponent': 0.0,
+            'phase_scale': 1.0,
+            'controlled': False,
+        },
+        {
+            'exponent': 0.5,
+            'phase_scale': 1.3,
+            'controlled': True,
+        },
+    ])
+    def test_parameter_shift_pisp_numeric_exponent(self, exponent, phase_scale,
+                                                   controlled):
+        """Test ParameterShift gradients for PISP with numeric exponent."""
+        qubits = cirq.GridQubit.rect(1, 3 if controlled else 2)
+        beta = sympy.Symbol('beta')
+        prep = cirq.Moment(
+            [cirq.rx(0.73 + 0.21 * i)(q) for i, q in enumerate(qubits)])
+        pisp_op = cirq.PhasedISwapPowGate(phase_exponent=phase_scale * beta,
+                                          exponent=exponent).on(
+                                              qubits[0], qubits[1])
+        if controlled:
+            pisp_op = pisp_op.controlled_by(qubits[2])
+        circuit = cirq.Circuit(prep, cirq.Moment(pisp_op))
+
+        psum = (0.7 * cirq.X(qubits[0]) * cirq.Z(qubits[1]) +
+                0.9 * cirq.Y(qubits[0]) * cirq.X(qubits[1]))
+        if controlled:
+            psum += 0.6 * cirq.Z(qubits[2]) * cirq.Y(qubits[0]) * cirq.X(
+                qubits[1])
+
+        beta_val = 0.72
+        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
+            analytic_op=circuit_execution_ops.get_expectation_op())
+        programs = util.convert_to_tensor([circuit])
+        symbol_names = tf.constant(['beta'])
+        ops = util.convert_to_tensor([[psum]])
+        symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
+
+        with tf.GradientTape() as tape:
+            tape.watch(symbol_values)
+            exp_val = ps_op(programs, symbol_names, symbol_values, ops)
+        grad = tape.gradient(exp_val, symbol_values)
+
+        qubit_map = {q: i for i, q in enumerate(qubits)}
+
+        def eval_exp(val):
+            resolved = cirq.resolve_parameters(circuit, {'beta': val})
+            state = cirq.Simulator(dtype=np.complex128).simulate(
+                resolved, qubit_order=qubits).final_state_vector
+            return psum.expectation_from_state_vector(state, qubit_map).real
+
+        eps = 1e-5
+        ref_grad = (eval_exp(beta_val + eps) -
+                    eval_exp(beta_val - eps)) / (2.0 * eps)
+        if exponent != 0.0:
+            self.assertGreater(abs(ref_grad), 1e-2)
+        self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
+        self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
+
+    def test_parameter_shift_pisp_partially_resolved_exponent(self):
+        """Test ParameterShift on PISP after resolving scaled exponent."""
+        qubits = cirq.GridQubit.rect(1, 2)
+        alpha, beta = sympy.symbols('alpha beta')
+        circuit = cirq.Circuit(
+            cirq.rx(0.73)(qubits[0]),
+            cirq.ry(-0.91)(qubits[1]),
+            cirq.PhasedISwapPowGate(phase_exponent=1.3 * beta,
+                                    exponent=0.7 * alpha).on(
+                                        qubits[0], qubits[1]),
+        )
+        psum = (0.7 * cirq.X(qubits[0]) * cirq.Z(qubits[1]) +
+                0.9 * cirq.Y(qubits[0]) * cirq.X(qubits[1]))
+
+        alpha_val = 0.5
+        beta_val = 0.72
+        resolved_programs = tfq_utility_ops.resolve_parameters(
+            util.convert_to_tensor([circuit]), tf.constant(['alpha']),
+            tf.constant([[alpha_val]], dtype=tf.float32))
+
+        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
+            analytic_op=circuit_execution_ops.get_expectation_op())
+        symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
+        with tf.GradientTape() as tape:
+            tape.watch(symbol_values)
+            exp_val = ps_op(resolved_programs, tf.constant(['beta']),
+                            symbol_values, util.convert_to_tensor([[psum]]))
+        grad = tape.gradient(exp_val, symbol_values)
+
+        qubit_map = {q: i for i, q in enumerate(qubits)}
+
+        def eval_exp(val):
+            resolved = cirq.resolve_parameters(circuit, {
+                'alpha': alpha_val,
+                'beta': val
+            })
+            state = cirq.Simulator(dtype=np.complex128).simulate(
+                resolved, qubit_order=qubits).final_state_vector
+            return psum.expectation_from_state_vector(state, qubit_map).real
+
+        eps = 1e-5
+        ref_grad = (eval_exp(beta_val + eps) -
+                    eval_exp(beta_val - eps)) / (2.0 * eps)
+        self.assertGreater(abs(ref_grad), 1e-2)
+        self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
+        self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
