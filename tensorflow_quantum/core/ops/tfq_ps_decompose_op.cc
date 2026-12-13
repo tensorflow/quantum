@@ -60,19 +60,30 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
 
     const int max_buffer_moments = 5;
 
-    Status parse_status = ::tensorflow::Status();
-    auto p_lock = absl::Mutex();
+    Status parse_status;
+    absl::Mutex p_lock;
+    auto record_error = [&](const Status &status) {
+      p_lock.Lock();
+      parse_status = status;
+      p_lock.Unlock();
+      return false;
+    };
     auto find_arg = [&](const Operation &op, absl::string_view key,
                         const Arg **out) {
       const auto it = op.args().find(key);
       if (TF_PREDICT_FALSE(it == op.args().end())) {
-        p_lock.Lock();
-        parse_status = tensorflow::errors::InvalidArgument(
-            absl::StrCat("Could not find arg: ", key, " in op."));
-        p_lock.Unlock();
-        return false;
+        return record_error(tensorflow::errors::InvalidArgument(
+            absl::StrCat("Could not find arg: ", key, " in op.")));
       }
       *out = &it->second;
+      return true;
+    };
+    auto check_qubits_size = [&](const Operation &op, int expected) {
+      if (TF_PREDICT_FALSE(op.qubits_size() != expected)) {
+        return record_error(tensorflow::errors::InvalidArgument(
+            absl::StrCat("Operation ", op.gate().id(), " expects ", expected,
+                         " qubit(s) but got ", op.qubits_size(), ".")));
+      }
       return true;
     };
 
@@ -94,7 +105,8 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
               const Arg *exponent = nullptr;
               const Arg *phase_exponent = nullptr;
               if (!find_arg(cur_op, "exponent", &exponent) ||
-                  !find_arg(cur_op, "phase_exponent", &phase_exponent)) {
+                  !find_arg(cur_op, "phase_exponent", &phase_exponent) ||
+                  !check_qubits_size(cur_op, 2)) {
                 return;
               }
               if (exponent->arg_case() == Arg::ArgCase::kSymbol ||
@@ -119,7 +131,8 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
               }
             } else if (cur_op.gate().id() == "ISP") {
               const Arg *exponent = nullptr;
-              if (!find_arg(cur_op, "exponent", &exponent)) {
+              if (!find_arg(cur_op, "exponent", &exponent) ||
+                  !check_qubits_size(cur_op, 2)) {
                 return;
               }
               if (exponent->arg_case() == Arg::ArgCase::kSymbol) {
@@ -135,7 +148,8 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
               const Arg *exponent = nullptr;
               const Arg *phase_exponent = nullptr;
               if (!find_arg(cur_op, "exponent", &exponent) ||
-                  !find_arg(cur_op, "phase_exponent", &phase_exponent)) {
+                  !find_arg(cur_op, "phase_exponent", &phase_exponent) ||
+                  !check_qubits_size(cur_op, 1)) {
                 return;
               }
               if (exponent->arg_case() == Arg::ArgCase::kSymbol ||
@@ -154,7 +168,8 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
               const Arg *theta = nullptr;
               const Arg *phi = nullptr;
               if (!find_arg(cur_op, "theta", &theta) ||
-                  !find_arg(cur_op, "phi", &phi)) {
+                  !find_arg(cur_op, "phi", &phi) ||
+                  !check_qubits_size(cur_op, 2)) {
                 return;
               }
               if (theta->arg_case() == Arg::ArgCase::kSymbol ||
@@ -293,8 +308,7 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
       default:
         break;
     }
-    *new_op.mutable_qubits() = {cur_op_qubits.begin() + use_target,
-                                cur_op_qubits.end() - !use_target};
+    new_op.add_qubits()->CopyFrom(cur_op_qubits.Get(use_target ? 1 : 0));
     // Copy over control metadata.
     new_op_map["control_qubits"].mutable_arg_value()->set_string_value(
         cur_op_map["control_qubits"].arg_value().string_value());
