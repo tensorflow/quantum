@@ -28,6 +28,8 @@ import sympy
 import cirq
 
 from tensorflow_quantum.core.ops import tfq_ps_util_ops
+from tensorflow_quantum.core.proto import program_pb2
+from tensorflow_quantum.core.serialize import serializer
 from tensorflow_quantum.python import util
 
 
@@ -64,6 +66,41 @@ def _complex_test_circuit():
             ]))
     ]
     return circuit_batch
+
+
+class PsWeightsWorkerStatusSyncTest(tf.test.TestCase):
+    """Tests worker status sync in tfq_ps_weights_from_symbols."""
+
+    def test_missing_symbols_batch(self):
+        """Tests multi-threaded batches with missing symbols fail."""
+        bit = cirq.LineQubit(0)
+        sym_alpha = sympy.Symbol('alpha')
+        sym_missing = sympy.Symbol('missing')
+        valid_circuit = cirq.Circuit(cirq.X(bit)**(sym_alpha * 1.5))
+        missing_circuit = cirq.Circuit(cirq.X(bit)**(sym_missing * 2.0))
+
+        valid_raw = util.convert_to_tensor([valid_circuit]).numpy()[0]
+        missing_raw = util.convert_to_tensor([missing_circuit]).numpy()[0]
+        symbols = tf.constant(['alpha'])
+
+        # 1. Fully invalid batch: 256 circuits with missing symbol.
+        all_missing_tensor = tf.constant([missing_raw] * 256)
+        for _ in range(20):
+            with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                        'not found in symbols'):
+                tfq_ps_util_ops.tfq_ps_weights_from_symbols(
+                    all_missing_tensor, symbols)
+
+        # 2. Mixed batch: 250 valid circuits and 6 missing-symbol entries.
+        mixed_batch = [valid_raw] * 256
+        for idx in [0, 42, 100, 150, 200, 255]:
+            mixed_batch[idx] = missing_raw
+        mixed_tensor = tf.constant(mixed_batch)
+        for _ in range(20):
+            with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                        'not found in symbols'):
+                tfq_ps_util_ops.tfq_ps_weights_from_symbols(
+                    mixed_tensor, symbols)
 
 
 class PSDecomposeTest(tf.test.TestCase, parameterized.TestCase):
@@ -361,6 +398,37 @@ class PSDecomposeTest(tf.test.TestCase, parameterized.TestCase):
 
         # Circuit 3. one PXP between two ISwapPowGates.
         self.assertEqual(len(decomposed_programs[2]), max_decomposed_length)
+
+    def test_missing_required_args(self):
+        """Ensure missing required operation args raise InvalidArgumentError."""
+        program = program_pb2.Program()
+        op = program.circuit.moments.add().operations.add()
+        op.gate.id = 'PISP'
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'Could not find arg: exponent in op'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([program.SerializeToString()]))
+
+        t = sympy.Symbol('t')
+        r = sympy.Symbol('r')
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        cases = [
+            (cirq.PhasedISwapPowGate(exponent=t, phase_exponent=r).on(q0, q1),
+             ('exponent', 'phase_exponent')),
+            (cirq.ISwapPowGate(exponent=t).on(q0, q1), ('exponent',)),
+            (cirq.PhasedXPowGate(exponent=t, phase_exponent=r).on(q0),
+             ('exponent', 'phase_exponent')),
+            (cirq.FSimGate(theta=t, phi=r).on(q0, q1), ('theta', 'phi')),
+        ]
+        for gate_op, required_keys in cases:
+            circuit = cirq.Circuit(gate_op)
+            for key in required_keys:
+                proto = serializer.serialize_circuit(circuit)
+                del proto.circuit.moments[0].operations[0].args[key]
+                with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                            f'Could not find arg: {key} in op'):
+                    tfq_ps_util_ops.tfq_ps_decompose(
+                        tf.constant([proto.SerializeToString()]))
 
     def _assert_valid_ps_decomposition(self, circuit, resolver,
                                        expected_moment_op_counts):
@@ -870,6 +938,19 @@ class PSWeightsFromSymbolTest(tf.test.TestCase):
                                     expected_regex='rank 1. Got rank 2.'):
             tfq_ps_util_ops.tfq_ps_weights_from_symbols(inputs, symbols)
 
+    def test_missing_required_args(self):
+        """Ensure missing required operation args raise InvalidArgumentError."""
+        bit = cirq.GridQubit(0, 0)
+        circuit = cirq.Circuit(cirq.X(bit)**(sympy.Symbol('delta') * 2))
+        symbols = tf.convert_to_tensor(['delta'])
+        for key in ('exponent', 'exponent_scalar'):
+            proto = serializer.serialize_circuit(circuit)
+            del proto.circuit.moments[0].operations[0].args[key]
+            with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                        f'Could not find arg: {key} in op'):
+                tfq_ps_util_ops.tfq_ps_weights_from_symbols(
+                    tf.constant([proto.SerializeToString()]), symbols)
+
     def test_many_values(self):
         """Ensure that padding with few symbols and many values works."""
         bit = cirq.LineQubit(1)
@@ -991,6 +1072,133 @@ class PSWeightsFromSymbolTest(tf.test.TestCase):
         res = tfq_ps_util_ops.tfq_ps_weights_from_symbols(inputs, symbols)
         # Because there are no weights to be gathered, the last dimension = 0
         self.assertAllClose(tf.shape(res), [len(circuit_batch), 2, 0])
+
+
+def _make_program_proto(gate_id, num_qubits, is_symbolic=True):
+    """Creates serialized Program proto with specified gate and qubit arity."""
+    prog = util.program_pb2.Program()
+    prog.language.gate_set = 'tfq_gate_set'
+    prog.circuit.scheduling_strategy = (
+        util.program_pb2.Circuit.MOMENT_BY_MOMENT)
+    moment = prog.circuit.moments.add()
+    op = moment.operations.add()
+    op.gate.id = gate_id
+    for i in range(num_qubits):
+        op.qubits.add().id = f'0_{i}'
+
+    if gate_id in ('PXP', 'PISP'):
+        if is_symbolic:
+            op.args['exponent'].symbol = 'alpha'
+            op.args['phase_exponent'].symbol = 'beta'
+        else:
+            op.args['exponent'].arg_value.float_value = 0.5
+            op.args['phase_exponent'].arg_value.float_value = 0.25
+        op.args['exponent_scalar'].arg_value.float_value = 1.0
+        op.args['phase_exponent_scalar'].arg_value.float_value = 1.0
+    elif gate_id == 'ISP':
+        if is_symbolic:
+            op.args['exponent'].symbol = 'alpha'
+        else:
+            op.args['exponent'].arg_value.float_value = 0.5
+        op.args['exponent_scalar'].arg_value.float_value = 1.0
+    elif gate_id == 'FSIM':
+        if is_symbolic:
+            op.args['theta'].symbol = 'alpha'
+            op.args['phi'].symbol = 'beta'
+        else:
+            op.args['theta'].arg_value.float_value = 0.5
+            op.args['phi'].arg_value.float_value = 0.25
+        op.args['theta_scalar'].arg_value.float_value = 1.0
+        op.args['phi_scalar'].arg_value.float_value = 1.0
+
+    op.args['control_qubits'].arg_value.string_value = ''
+    op.args['control_values'].arg_value.string_value = ''
+    return prog.SerializeToString()
+
+
+class PsDecomposeQubitArityTest(tf.test.TestCase):
+    """Tests arity validation and qubit mapping in tfq_ps_decompose."""
+
+    def test_pxp_invalid_arity(self):
+        """Verifies PXP gate arity validation on 0 and 2 qubits."""
+        for num_qubits in (0, 2):
+            for is_symbolic in (True, False):
+                raw_program = _make_program_proto('PXP', num_qubits,
+                                                  is_symbolic)
+                inputs = tf.constant([raw_program], dtype=tf.string)
+                pattern = (f'Operation PXP expects 1 qubit\\(s\\) '
+                           f'but got {num_qubits}\\.')
+                with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                            pattern):
+                    tfq_ps_util_ops.tfq_ps_decompose(inputs)
+
+    def test_two_qubit_gates_invalid_arity(self):
+        """Verifies arity validation on PISP, ISP, and FSIM gates."""
+        for gate_id in ('PISP', 'ISP', 'FSIM'):
+            for num_qubits in (0, 1, 3):
+                for is_symbolic in (True, False):
+                    raw_program = _make_program_proto(gate_id, num_qubits,
+                                                      is_symbolic)
+                    inputs = tf.constant([raw_program], dtype=tf.string)
+                    pattern = (f'Operation {gate_id} expects 2 qubit\\(s\\) '
+                               f'but got {num_qubits}\\.')
+                    with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                                pattern):
+                        tfq_ps_util_ops.tfq_ps_decompose(inputs)
+
+    def test_batch_concurrent_parse_status_propagation(self):
+        """Verifies status propagation in concurrent multi-element batches."""
+        batch = []
+        for i in range(64):
+            if i % 8 == 3:
+                batch.append(_make_program_proto('PISP', 0, is_symbolic=True))
+            elif i % 8 == 7:
+                batch.append(_make_program_proto('PXP', 0, is_symbolic=True))
+            elif i % 2 == 0:
+                batch.append(_make_program_proto('PISP', 2, is_symbolic=True))
+            else:
+                batch.append(_make_program_proto('PXP', 1, is_symbolic=True))
+
+        inputs = tf.constant(batch, dtype=tf.string)
+        with self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError,
+                r'Operation (PISP|PXP) expects (1|2) qubit\(s\) but got 0\.'):
+            tfq_ps_util_ops.tfq_ps_decompose(inputs)
+
+    def test_pisp_positive_decomposition_qubit_mapping(self):
+        """Verifies decomposed PISP circuits map control and target qubits."""
+        q0 = cirq.GridQubit(0, 0)
+        q1 = cirq.GridQubit(0, 1)
+        alpha = sympy.Symbol('alpha')
+        beta = sympy.Symbol('beta')
+        circuit = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=alpha).on(q0, q1))
+        inputs = util.convert_to_tensor([circuit])
+        outputs = tfq_ps_util_ops.tfq_ps_decompose(inputs)
+        decomposed_programs = util.from_tensor(outputs)
+        self.assertLen(decomposed_programs, 1)
+        decomposed_circuit = decomposed_programs[0]
+
+        self.assertLen(decomposed_circuit.moments, 6)
+        self.assertEqual(decomposed_circuit.moments[0].operations[0].qubits,
+                         (q0,))
+        self.assertEqual(decomposed_circuit.moments[1].operations[0].qubits,
+                         (q1,))
+        self.assertEqual(decomposed_circuit.moments[2].operations[0].qubits,
+                         (q0, q1))
+        self.assertEqual(decomposed_circuit.moments[3].operations[0].qubits,
+                         (q0, q1))
+        self.assertEqual(decomposed_circuit.moments[4].operations[0].qubits,
+                         (q0,))
+        self.assertEqual(decomposed_circuit.moments[5].operations[0].qubits,
+                         (q1,))
+
+        resolver = {'alpha': 0.35, 'beta': 0.72}
+        self.assertAllClose(
+            cirq.unitary(cirq.resolve_parameters(circuit, resolver)),
+            cirq.unitary(cirq.resolve_parameters(decomposed_circuit, resolver)),
+            atol=1e-5)
 
 
 if __name__ == "__main__":
