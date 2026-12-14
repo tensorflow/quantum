@@ -17,8 +17,53 @@ import tensorflow as tf
 from tensorflow_quantum.core.ops.math_ops import inner_product_op
 
 
-@tf.function
 @tf.custom_gradient
+def _fidelity_f32(programs, symbol_names, symbol_values, other_programs):
+    """Differentiable fidelity helper operating on float32 symbol values."""
+    # Stop gradients on the raw forward op so persistent tapes and @tf.function
+    # tracing do not attempt to differentiate through TfqInnerProduct directly.
+    ip = tf.stop_gradient(
+        inner_product_op.MATH_OP_MODULE.tfq_inner_product(
+            programs, symbol_names, symbol_values, other_programs))
+
+    def grad(dy):
+
+        def _true_grad():
+            # For z = ip = u + i*v and g = dz/dtheta = a + i*b,
+            # d(|z|^2)/dtheta = 2 * Re(conj(z) * g) = 2 * (u*a + v*b).
+            # TfqInnerProductGrad only accepts real float32 weights, so
+            # backpropagate the real and imaginary weights separately.
+            f32_dy = tf.cast(dy, tf.float32)
+            real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+                programs, symbol_names, symbol_values, other_programs,
+                f32_dy * tf.math.real(ip))
+            imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+                programs, symbol_names, symbol_values, other_programs,
+                f32_dy * tf.math.imag(ip))
+            return 2.0 * (tf.math.real(real_grad) + tf.math.imag(imag_grad))
+
+        n_params = (symbol_values.shape[1]
+                    if symbol_values.shape.rank == 2 else None)
+        if n_params is None and symbol_names.shape.rank == 1:
+            n_params = symbol_names.shape[0]
+        if n_params == 0:
+            inner_prod_grad = tf.zeros_like(symbol_values, dtype=tf.float32)
+        elif n_params is not None and n_params > 0:
+            inner_prod_grad = _true_grad()
+        else:
+            ret_zero = tf.equal(tf.size(symbol_names), 0)
+            inner_prod_grad = tf.cond(
+                ret_zero,
+                lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
+                _true_grad)
+        if symbol_values.shape.rank is not None:
+            inner_prod_grad = tf.ensure_shape(inner_prod_grad,
+                                              symbol_values.shape)
+        return [None, None, inner_prod_grad, None]
+
+    return tf.math.abs(ip)**2, grad
+
+
 def fidelity(programs, symbol_names, symbol_values, other_programs):
     r"""Calculate the fidelity between circuits.
 
@@ -81,33 +126,8 @@ def fidelity(programs, symbol_names, symbol_values, other_programs):
             to the fidelity of `programs[i]` with `symbol_values[i]`
             resolved in and `other_programs[i][j]`.
     """
+    programs = tf.convert_to_tensor(programs, dtype=tf.string)
+    symbol_names = tf.convert_to_tensor(symbol_names, dtype=tf.string)
     f32_vals = tf.cast(symbol_values, tf.float32)
-    ip = inner_product_op.inner_product(programs, symbol_names, f32_vals,
-                                        other_programs)
-
-    def grad(dy):
-
-        def _true_grad():
-            # The gradient is sum_j dy[i][j] * 2 * Re(conj(ip[i][j]) * g[i][j]),
-            # where g is the derivative of ip. The weights conj(ip) must be
-            # applied inside the sum over j, but _inner_product_grad only
-            # accepts real weights, so the real and imaginary parts are
-            # backpropagated separately. The imaginary term is subtracted
-            # because _inner_product_grad returns the complex conjugate of the
-            # weighted sum of g.
-            f32_dy = tf.cast(dy, tf.float32)
-            real_grad = inner_product_op._inner_product_grad(
-                programs, symbol_names, symbol_values, other_programs,
-                f32_dy * tf.math.real(ip))
-            imag_grad = inner_product_op._inner_product_grad(
-                programs, symbol_names, symbol_values, other_programs,
-                f32_dy * tf.math.imag(ip))
-            return 2. * (tf.math.real(real_grad) - tf.math.imag(imag_grad))
-
-        ret_zero = tf.equal(tf.size(symbol_names), 0)
-        inner_prod_grad = tf.cond(
-            ret_zero, lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
-            _true_grad)
-        return [None, None, inner_prod_grad, None]
-
-    return tf.math.abs(ip)**2, grad
+    other_programs = tf.convert_to_tensor(other_programs, dtype=tf.string)
+    return _fidelity_f32(programs, symbol_names, f32_vals, other_programs)
