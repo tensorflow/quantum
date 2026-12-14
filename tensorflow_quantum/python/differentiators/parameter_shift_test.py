@@ -203,6 +203,43 @@ class ParameterShiftTest(tf.test.TestCase, parameterized.TestCase):
                             atol=1e-5)
         self.assertAllEqual(expected_batch_mapper, test_batch_mapper)
 
+    def _assert_pisp_expectation_and_grad_match_fd(self,
+                                                   programs,
+                                                   ref_circuit,
+                                                   qubits,
+                                                   psum,
+                                                   beta_val,
+                                                   fixed_params=None,
+                                                   expect_nonzero_grad=True):
+        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
+            analytic_op=circuit_execution_ops.get_expectation_op())
+        symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
+        with tf.GradientTape() as tape:
+            tape.watch(symbol_values)
+            exp_val = ps_op(programs, tf.constant(['beta']), symbol_values,
+                            util.convert_to_tensor([[psum]]))
+        grad = tape.gradient(exp_val, symbol_values)
+
+        qubit_map = {q: i for i, q in enumerate(qubits)}
+        base_params = dict(fixed_params or {})
+
+        def eval_exp(val):
+            resolved = cirq.resolve_parameters(ref_circuit, {
+                **base_params,
+                'beta': val,
+            })
+            state = cirq.Simulator(dtype=np.complex128).simulate(
+                resolved, qubit_order=qubits).final_state_vector
+            return psum.expectation_from_state_vector(state, qubit_map).real
+
+        eps = 1e-5
+        ref_grad = (eval_exp(beta_val + eps) -
+                    eval_exp(beta_val - eps)) / (2.0 * eps)
+        if expect_nonzero_grad:
+            self.assertGreater(abs(ref_grad), 1e-2)
+        self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
+        self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
+
     @parameterized.parameters([
         {
             'exponent': 1.0,
@@ -250,34 +287,13 @@ class ParameterShiftTest(tf.test.TestCase, parameterized.TestCase):
             psum += 0.6 * cirq.Z(qubits[2]) * cirq.Y(qubits[0]) * cirq.X(
                 qubits[1])
 
-        beta_val = 0.72
-        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
-            analytic_op=circuit_execution_ops.get_expectation_op())
-        programs = util.convert_to_tensor([circuit])
-        symbol_names = tf.constant(['beta'])
-        ops = util.convert_to_tensor([[psum]])
-        symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
-
-        with tf.GradientTape() as tape:
-            tape.watch(symbol_values)
-            exp_val = ps_op(programs, symbol_names, symbol_values, ops)
-        grad = tape.gradient(exp_val, symbol_values)
-
-        qubit_map = {q: i for i, q in enumerate(qubits)}
-
-        def eval_exp(val):
-            resolved = cirq.resolve_parameters(circuit, {'beta': val})
-            state = cirq.Simulator(dtype=np.complex128).simulate(
-                resolved, qubit_order=qubits).final_state_vector
-            return psum.expectation_from_state_vector(state, qubit_map).real
-
-        eps = 1e-5
-        ref_grad = (eval_exp(beta_val + eps) -
-                    eval_exp(beta_val - eps)) / (2.0 * eps)
-        if exponent != 0.0:
-            self.assertGreater(abs(ref_grad), 1e-2)
-        self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
-        self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
+        self._assert_pisp_expectation_and_grad_match_fd(
+            programs=util.convert_to_tensor([circuit]),
+            ref_circuit=circuit,
+            qubits=qubits,
+            psum=psum,
+            beta_val=0.72,
+            expect_nonzero_grad=(exponent != 0.0))
 
     def test_parameter_shift_pisp_partially_resolved_exponent(self):
         """Test ParameterShift on PISP after resolving scaled exponent."""
@@ -294,37 +310,16 @@ class ParameterShiftTest(tf.test.TestCase, parameterized.TestCase):
                 0.9 * cirq.Y(qubits[0]) * cirq.X(qubits[1]))
 
         alpha_val = 0.5
-        beta_val = 0.72
         resolved_programs = tfq_utility_ops.resolve_parameters(
             util.convert_to_tensor([circuit]), tf.constant(['alpha']),
             tf.constant([[alpha_val]], dtype=tf.float32))
-
-        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
-            analytic_op=circuit_execution_ops.get_expectation_op())
-        symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
-        with tf.GradientTape() as tape:
-            tape.watch(symbol_values)
-            exp_val = ps_op(resolved_programs, tf.constant(['beta']),
-                            symbol_values, util.convert_to_tensor([[psum]]))
-        grad = tape.gradient(exp_val, symbol_values)
-
-        qubit_map = {q: i for i, q in enumerate(qubits)}
-
-        def eval_exp(val):
-            resolved = cirq.resolve_parameters(circuit, {
-                'alpha': alpha_val,
-                'beta': val
-            })
-            state = cirq.Simulator(dtype=np.complex128).simulate(
-                resolved, qubit_order=qubits).final_state_vector
-            return psum.expectation_from_state_vector(state, qubit_map).real
-
-        eps = 1e-5
-        ref_grad = (eval_exp(beta_val + eps) -
-                    eval_exp(beta_val - eps)) / (2.0 * eps)
-        self.assertGreater(abs(ref_grad), 1e-2)
-        self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
-        self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
+        self._assert_pisp_expectation_and_grad_match_fd(
+            programs=resolved_programs,
+            ref_circuit=circuit,
+            qubits=qubits,
+            psum=psum,
+            beta_val=0.72,
+            fixed_params={'alpha': alpha_val})
 
 
 if __name__ == "__main__":

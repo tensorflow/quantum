@@ -653,139 +653,185 @@ class PSDecomposeTest(tf.test.TestCase):
             self.assertEqual(val, 0.0)
             self.assertEqual(math.copysign(1.0, val), 1.0)
 
-    def test_phased_iswap_invalid_exponent_protos(self):
+    def _assert_invalid_decompose_proto(self, name, proto, error_regex):
+        with self.subTest(name=name):
+            with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                        error_regex):
+                tfq_ps_util_ops.tfq_ps_decompose(
+                    tf.constant([proto.SerializeToString()]))
+
+    def test_iswap_symbolic_exponent_proto_edge_cases(self):
+        """Test ISP kSymbol double_value, missing scalar, and zero scalar."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        alpha = sympy.Symbol('alpha')
+
+        # 1. Valid double_value encoding for exponent_scalar.
+        orig_scaled = cirq.Circuit(
+            cirq.ISwapPowGate(exponent=0.7 * alpha).on(q0, q1))
+        proto_double = serializer.serialize_circuit(orig_scaled)
+        op_double = proto_double.circuit.moments[0].operations[0]
+        op_double.args['exponent_scalar'].arg_value.double_value = 0.7
+        decomposed_double = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto_double.SerializeToString()])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_double), {'alpha'})
+        self.assertLen(decomposed_double.moments, 2)
+        self.assertAllClose(cirq.unitary(
+            cirq.resolve_parameters(orig_scaled, {'alpha': 0.41})),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed_double,
+                                                        {'alpha': 0.41})),
+                            atol=1e-5)
+
+        # 2. Missing exponent_scalar and control metadata default cleanly
+        # (exponent_scalar defaults to 1.0, not 0.0).
+        orig_unit = cirq.Circuit(cirq.ISwapPowGate(exponent=alpha).on(q0, q1))
+        proto_minimal = serializer.serialize_circuit(orig_unit)
+        op_minimal = proto_minimal.circuit.moments[0].operations[0]
+        del op_minimal.args['exponent_scalar']
+        del op_minimal.args['control_qubits']
+        del op_minimal.args['control_values']
+        decomposed_minimal = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto_minimal.SerializeToString()])))[0]
+        self.assertEqual(cirq.parameter_names(decomposed_minimal), {'alpha'})
+        self.assertAllClose(cirq.unitary(
+            cirq.resolve_parameters(orig_unit, {'alpha': 0.41})),
+                            cirq.unitary(
+                                cirq.resolve_parameters(decomposed_minimal,
+                                                        {'alpha': 0.41})),
+                            atol=1e-5)
+
+        # 3. Zero exponent_scalar normalizes -0.0 to +0.0 on both XXP and YYP.
+        proto_zero_scalar = serializer.serialize_circuit(orig_unit)
+        op_zero_scalar = proto_zero_scalar.circuit.moments[0].operations[0]
+        op_zero_scalar.args['exponent_scalar'].arg_value.float_value = 0.0
+        raw_out = tfq_ps_util_ops.tfq_ps_decompose(
+            tf.constant([proto_zero_scalar.SerializeToString()])).numpy()[0]
+        out_proto = program_pb2.Program()
+        out_proto.ParseFromString(raw_out)
+        for moment_idx in (0, 1):
+            out_op = out_proto.circuit.moments[moment_idx].operations[0]
+            val = out_op.args['exponent_scalar'].arg_value.float_value
+            self.assertEqual(val, 0.0)
+            self.assertEqual(math.copysign(1.0, val), 1.0)
+
+    def test_iswap_and_phased_iswap_invalid_exponent_protos(self):
         """Test malformed exponent and exponent_scalar args raise errors."""
         q0, q1 = cirq.GridQubit.rect(1, 2)
         alpha = sympy.Symbol('alpha')
         beta = sympy.Symbol('beta')
-        base_num = cirq.Circuit(
+        base_pisp_num = cirq.Circuit(
             cirq.PhasedISwapPowGate(phase_exponent=beta,
                                     exponent=0.5).on(q0, q1))
-        base_sym = cirq.Circuit(
+        base_pisp_sym = cirq.Circuit(
             cirq.PhasedISwapPowGate(phase_exponent=beta,
                                     exponent=alpha).on(q0, q1))
+        base_isp_sym = cirq.Circuit(
+            cirq.ISwapPowGate(exponent=alpha).on(q0, q1))
 
-        # Unset exponent arg (ARG_NOT_SET).
-        proto = serializer.serialize_circuit(base_num)
+        # PISP numeric/malformed exponent cases.
+        proto = serializer.serialize_circuit(base_pisp_num)
         proto.circuit.moments[0].operations[0].args['exponent'].Clear()
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'Unsupported arg type for exponent'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_unset_exponent', proto, 'Unsupported arg type for exponent')
 
-        # ArgFunction exponent (kFunc).
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         proto.circuit.moments[0].operations[0].args['exponent'].func.type = (
             'add')
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'Unsupported arg type for exponent'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_func_exponent', proto, 'Unsupported arg type for exponent')
 
-        # Empty symbol name in exponent.
-        proto = serializer.serialize_circuit(base_sym)
-        proto.circuit.moments[0].operations[0].args['exponent'].symbol = ''
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'Empty symbol name in arg: exponent'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
-
-        # Non-numeric kArgValue for exponent (string_value / bool_values).
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         proto.circuit.moments[0].operations[0].args[
             'exponent'].arg_value.string_value = 'bad'
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'Expected float or double arg value'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_string_exponent', proto, 'Expected float or double arg value')
 
-        # Non-numeric exponent_scalar (symbol or string_value).
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         proto.circuit.moments[0].operations[0].args[
             'exponent_scalar'].symbol = 's'
-        with self.assertRaisesRegex(
-                tf.errors.InvalidArgumentError,
-                'Expected numeric arg value for '
-                'exponent_scalar'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_num_symbol_exponent_scalar', proto,
+            'Expected numeric arg value for exponent_scalar')
 
-        proto = serializer.serialize_circuit(base_sym)
-        proto.circuit.moments[0].operations[0].args[
-            'exponent_scalar'].arg_value.string_value = 'bad'
-        with self.assertRaisesRegex(
-                tf.errors.InvalidArgumentError,
-                'Expected float or double arg value for exponent_scalar'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
-
-        # Finite double_value overflowing float range (exponent, scalar,
-        # and product).
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         proto.circuit.moments[0].operations[0].args[
             'exponent'].arg_value.double_value = 1e300
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'overflows float range'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto('pisp_overflow_exponent_double',
+                                             proto, 'overflows float range')
 
-        proto = serializer.serialize_circuit(base_sym)
-        proto.circuit.moments[0].operations[0].args[
-            'exponent_scalar'].arg_value.double_value = 1e300
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'overflows float range'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
-
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         op = proto.circuit.moments[0].operations[0]
         op.args['exponent'].arg_value.float_value = 10.0
         op.args['exponent_scalar'].arg_value.float_value = 1e38
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'overflows float range'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto('pisp_overflow_product_float',
+                                             proto, 'overflows float range')
 
-        # Finite double_value product overflowing double to +/-inf.
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         op = proto.circuit.moments[0].operations[0]
         op.args['exponent'].arg_value.double_value = 1e200
         op.args['exponent_scalar'].arg_value.double_value = 1e200
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'is non-finite or overflows float range'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_overflow_product_double', proto,
+            'is non-finite or overflows float range')
 
-        # Direct non-finite values (+/-inf, NaN) in exponent or scalar.
         for bad_val in (float('inf'), float('-inf'), float('nan')):
             for field in ('float_value', 'double_value'):
-                proto = serializer.serialize_circuit(base_num)
+                proto = serializer.serialize_circuit(base_pisp_num)
                 op = proto.circuit.moments[0].operations[0]
                 setattr(op.args['exponent'].arg_value, field, bad_val)
-                with self.assertRaisesRegex(
-                        tf.errors.InvalidArgumentError,
-                        'is non-finite or overflows float range'):
-                    tfq_ps_util_ops.tfq_ps_decompose(
-                        tf.constant([proto.SerializeToString()]))
+                self._assert_invalid_decompose_proto(
+                    f'pisp_nonfinite_exponent_{field}_{bad_val}', proto,
+                    'is non-finite or overflows float range')
 
-                proto = serializer.serialize_circuit(base_sym)
-                op = proto.circuit.moments[0].operations[0]
-                setattr(op.args['exponent_scalar'].arg_value, field, bad_val)
-                with self.assertRaisesRegex(
-                        tf.errors.InvalidArgumentError,
-                        'is non-finite or overflows float range'):
-                    tfq_ps_util_ops.tfq_ps_decompose(
-                        tf.constant([proto.SerializeToString()]))
-
-        # Non-finite product from 0.0 * inf -> NaN.
-        proto = serializer.serialize_circuit(base_num)
+        proto = serializer.serialize_circuit(base_pisp_num)
         op = proto.circuit.moments[0].operations[0]
         op.args['exponent'].arg_value.float_value = 0.0
         op.args['exponent_scalar'].arg_value.float_value = float('inf')
-        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
-                                    'is non-finite or overflows float range'):
-            tfq_ps_util_ops.tfq_ps_decompose(
-                tf.constant([proto.SerializeToString()]))
+        self._assert_invalid_decompose_proto(
+            'pisp_zero_times_inf_product', proto,
+            'is non-finite or overflows float range')
+
+        # kSymbol error cases exercised across both PISP and ISP call sites.
+        for gate_name, base_sym in (('pisp', base_pisp_sym), ('isp',
+                                                              base_isp_sym)):
+            proto = serializer.serialize_circuit(base_sym)
+            proto.circuit.moments[0].operations[0].args['exponent'].symbol = ''
+            self._assert_invalid_decompose_proto(
+                f'{gate_name}_empty_symbol', proto,
+                'Empty symbol name in arg: exponent')
+
+            proto = serializer.serialize_circuit(base_sym)
+            proto.circuit.moments[0].operations[0].args[
+                'exponent_scalar'].symbol = 's'
+            self._assert_invalid_decompose_proto(
+                f'{gate_name}_symbol_exponent_scalar', proto,
+                'Expected numeric arg value for exponent_scalar')
+
+            proto = serializer.serialize_circuit(base_sym)
+            proto.circuit.moments[0].operations[0].args[
+                'exponent_scalar'].arg_value.string_value = 'bad'
+            self._assert_invalid_decompose_proto(
+                f'{gate_name}_string_exponent_scalar', proto,
+                'Expected float or double arg value for exponent_scalar')
+
+            proto = serializer.serialize_circuit(base_sym)
+            proto.circuit.moments[0].operations[0].args[
+                'exponent_scalar'].arg_value.double_value = 1e300
+            self._assert_invalid_decompose_proto(
+                f'{gate_name}_overflow_exponent_scalar_double', proto,
+                'overflows float range')
+
+            for bad_val in (float('inf'), float('-inf'), float('nan')):
+                for field in ('float_value', 'double_value'):
+                    proto = serializer.serialize_circuit(base_sym)
+                    op = proto.circuit.moments[0].operations[0]
+                    setattr(op.args['exponent_scalar'].arg_value, field,
+                            bad_val)
+                    self._assert_invalid_decompose_proto(
+                        f'{gate_name}_nonfinite_scalar_{field}_{bad_val}',
+                        proto, 'is non-finite or overflows float range')
 
 
 class PSSymbolReplaceTest(tf.test.TestCase):

@@ -120,12 +120,7 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
                 Operation new_op;
                 Operation xx_op;
                 Operation yy_op;
-                Status status = getOpForISP(cur_op, "XXP", *exponent, &xx_op);
-                if (TF_PREDICT_FALSE(!status.ok())) {
-                  record_error(status);
-                  return;
-                }
-                status = getOpForISP(cur_op, "YYP", *exponent, &yy_op);
+                Status status = getOpsForISP(cur_op, *exponent, &xx_op, &yy_op);
                 if (TF_PREDICT_FALSE(!status.ok())) {
                   record_error(status);
                   return;
@@ -153,12 +148,7 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
                 if (num_extra_moments == 0) num_extra_moments = 1;
                 Operation xx_op;
                 Operation yy_op;
-                Status status = getOpForISP(cur_op, "XXP", *exponent, &xx_op);
-                if (TF_PREDICT_FALSE(!status.ok())) {
-                  record_error(status);
-                  return;
-                }
-                status = getOpForISP(cur_op, "YYP", *exponent, &yy_op);
+                Status status = getOpsForISP(cur_op, *exponent, &xx_op, &yy_op);
                 if (TF_PREDICT_FALSE(!status.ok())) {
                   record_error(status);
                   return;
@@ -272,8 +262,9 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
 
   // Helper functions for decompositions of ISwapPowGate, PhasedX, FSIM,
   //  PhasedISwapPow.
-  static Status getOpForISP(const Operation &cur_op, const std::string &id,
-                            const Arg &target_exponent, Operation *new_op) {
+  static Status getOpsForISP(const Operation &cur_op,
+                             const Arg &target_exponent, Operation *xx_op,
+                             Operation *yy_op) {
     // Step 1. parse the current op.
     const auto &cur_op_map = cur_op.args();
     const auto scalar_it = cur_op_map.find("exponent_scalar");
@@ -286,11 +277,11 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
       }
     }
     const auto &cur_op_qubits = cur_op.qubits();
-    // Step 2. create a new op.
-    new_op->Clear();
-    new_op->mutable_gate()->set_id(id);
+    // Step 2. create the XXP op.
+    xx_op->Clear();
+    xx_op->mutable_gate()->set_id("XXP");
     // Step 3. add global_shift, exponent_scalar, exponent.
-    auto &new_op_map = *new_op->mutable_args();
+    auto &new_op_map = *xx_op->mutable_args();
     new_op_map["global_shift"].mutable_arg_value()->set_float_value(-0.5f);
     switch (target_exponent.arg_case()) {
       case Arg::ArgCase::kSymbol: {
@@ -342,8 +333,10 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
     new_op_map["control_values"].mutable_arg_value()->set_string_value(
         (cv_it != cur_op_map.end()) ? cv_it->second.arg_value().string_value()
                                     : "");
-    // Step 4. add qubits.
-    *new_op->mutable_qubits() = {cur_op_qubits.begin(), cur_op_qubits.end()};
+    // Step 4. add qubits and derive the matching YYP op.
+    *xx_op->mutable_qubits() = {cur_op_qubits.begin(), cur_op_qubits.end()};
+    *yy_op = *xx_op;
+    yy_op->mutable_gate()->set_id("YYP");
     return ::tensorflow::Status();
   }
 
