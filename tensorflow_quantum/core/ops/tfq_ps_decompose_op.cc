@@ -251,13 +251,15 @@ class TfqPsDecomposeOp : public tensorflow::OpKernel {
   }
 
   static Status narrowToFloat(double value, absl::string_view key, float *out) {
-    // Reject finite values outside float range to avoid UB on narrowing.
+    // Reject non-finite values (including double-overflowed products) and
+    // finite values outside float range to avoid UB on narrowing.
     if (TF_PREDICT_FALSE(
-            std::isfinite(value) &&
+            !std::isfinite(value) ||
             std::fabs(value) >
                 static_cast<double>(std::numeric_limits<float>::max()))) {
       return tensorflow::errors::InvalidArgument(
-          absl::StrCat("Numeric value for ", key, " overflows float range."));
+          absl::StrCat("Numeric value for ", key,
+                       " is non-finite or overflows float range."));
     }
     float narrowed = static_cast<float>(value);
     // Normalize -0.0f so zero values serialize consistently.

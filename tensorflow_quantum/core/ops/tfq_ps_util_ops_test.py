@@ -746,6 +746,47 @@ class PSDecomposeTest(tf.test.TestCase):
             tfq_ps_util_ops.tfq_ps_decompose(
                 tf.constant([proto.SerializeToString()]))
 
+        # Finite double_value product overflowing double to +/-inf.
+        proto = serializer.serialize_circuit(base_num)
+        op = proto.circuit.moments[0].operations[0]
+        op.args['exponent'].arg_value.double_value = 1e200
+        op.args['exponent_scalar'].arg_value.double_value = 1e200
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'is non-finite or overflows float range'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
+        # Direct non-finite values (+/-inf, NaN) in exponent or scalar.
+        for bad_val in (float('inf'), float('-inf'), float('nan')):
+            for field in ('float_value', 'double_value'):
+                proto = serializer.serialize_circuit(base_num)
+                op = proto.circuit.moments[0].operations[0]
+                setattr(op.args['exponent'].arg_value, field, bad_val)
+                with self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError,
+                        'is non-finite or overflows float range'):
+                    tfq_ps_util_ops.tfq_ps_decompose(
+                        tf.constant([proto.SerializeToString()]))
+
+                proto = serializer.serialize_circuit(base_sym)
+                op = proto.circuit.moments[0].operations[0]
+                setattr(op.args['exponent_scalar'].arg_value, field, bad_val)
+                with self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError,
+                        'is non-finite or overflows float range'):
+                    tfq_ps_util_ops.tfq_ps_decompose(
+                        tf.constant([proto.SerializeToString()]))
+
+        # Non-finite product from 0.0 * inf -> NaN.
+        proto = serializer.serialize_circuit(base_num)
+        op = proto.circuit.moments[0].operations[0]
+        op.args['exponent'].arg_value.float_value = 0.0
+        op.args['exponent_scalar'].arg_value.float_value = float('inf')
+        with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                    'is non-finite or overflows float range'):
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto.SerializeToString()]))
+
 
 class PSSymbolReplaceTest(tf.test.TestCase):
     """Tests tfq_ps_symbol_replace."""
