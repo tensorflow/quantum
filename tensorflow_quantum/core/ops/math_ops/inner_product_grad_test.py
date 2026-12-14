@@ -519,7 +519,13 @@ class InnerProductGradEmptyBatchTest(tf.test.TestCase, parameterized.TestCase):
 
 class InnerProductGradComputeSmallTest(tf.test.TestCase,
                                        parameterized.TestCase):
-    """Regression tests for ComputeSmall row-ownership and sparse flush."""
+    """Regression tests for ComputeSmall row-ownership and sparse flush.
+
+    Test shapes are sized to exceed Eigen ParallelFor's parallelization
+    threshold and include prime inner dimensions and misaligned batch counts
+    so shards split rows and transition between owned and shared rows across
+    thread counts (reinforced by the 4-thread-pinned Bazel test target).
+    """
 
     @staticmethod
     def _build_fixed_circuit(qubits, rng):
@@ -530,6 +536,23 @@ class InnerProductGradComputeSmallTest(tf.test.TestCase,
             ops.append(cirq.Y(q)**float(rng.uniform(-1.0, 1.0)))
         for i in range(len(qubits) - 1):
             ops.append(cirq.CNOT(qubits[i], qubits[i + 1]))
+        return cirq.Circuit(ops)
+
+    @staticmethod
+    def _build_parameterized_circuit(qubits,
+                                     symbols,
+                                     used_indices,
+                                     row_offset=0,
+                                     reps=1):
+        """Builds a deterministic parameterized circuit on used_indices."""
+        gates = (cirq.X, cirq.Y, cirq.Z)
+        ops = [cirq.H(q) for q in qubits]
+        for rep in range(reps):
+            for idx, sym_idx in enumerate(used_indices):
+                qubit = qubits[(idx + rep + row_offset) % len(qubits)]
+                ops.append(gates[(idx + rep) % 3](qubit)**symbols[sym_idx])
+            c_idx = (rep + row_offset) % (len(qubits) - 1)
+            ops.append(cirq.CNOT(qubits[c_idx], qubits[c_idx + 1]))
         return cirq.Circuit(ops)
 
     @staticmethod
@@ -556,7 +579,7 @@ class InnerProductGradComputeSmallTest(tf.test.TestCase,
             'n_qubits': 6,
         },
         {
-            'batch_size': 20,
+            'batch_size': 19,
             'inner_dim_size': 5,
             'n_qubits': 4,
         },
@@ -644,27 +667,24 @@ class InnerProductGradComputeSmallTest(tf.test.TestCase,
                                      dtype=np.complex64))
 
     def test_compute_small_repeated_symbols_sparse_params(self):
-        """Checks repeated symbols and sparse touched-index flushing."""
+        """Checks repeated symbols and sparse boundary-index flushing."""
         rng = np.random.default_rng(3037)
         batch_size = 2
         inner_dim_size = 17
         n_params = 32
-        used_indices = (1, 7, 19, 30)
+        used_indices = (0, 7, 19, n_params - 1)
         qubits = cirq.LineQubit.range(6)
         symbol_names = [f'p_{i}' for i in range(n_params)]
         symbols = [sympy.Symbol(name) for name in symbol_names]
-        gates = (cirq.X, cirq.Y, cirq.Z)
 
-        circuit_batch = []
-        for _ in range(batch_size):
-            ops = [cirq.H(q) for q in qubits]
-            for rep in range(3):
-                for j, sym_idx in enumerate(used_indices):
-                    qubit = qubits[(j + rep) % len(qubits)]
-                    ops.append(gates[(j + rep) % 3](qubit)**symbols[sym_idx])
-                c_idx = rep % (len(qubits) - 1)
-                ops.append(cirq.CNOT(qubits[c_idx], qubits[c_idx + 1]))
-            circuit_batch.append(cirq.Circuit(ops))
+        circuit_batch = [
+            self._build_parameterized_circuit(qubits,
+                                              symbols,
+                                              used_indices,
+                                              row_offset=b_idx,
+                                              reps=3)
+            for b_idx in range(batch_size)
+        ]
 
         other_batch = [[
             self._build_fixed_circuit(qubits, rng)
@@ -694,6 +714,117 @@ class InnerProductGradComputeSmallTest(tf.test.TestCase,
             actual.numpy()[:, unused_mask],
             np.zeros((batch_size, n_params - len(used_indices)),
                      dtype=np.complex64))
+
+    def test_compute_small_mixed_empty_and_parameterized(self):
+        """Checks ComputeSmall with alternating empty and parameterized rows."""
+        rng = np.random.default_rng(4049)
+        batch_size = 4
+        inner_dim_size = 17
+        n_params = 32
+        used_indices = (0, 1, n_params // 2, n_params - 1)
+        qubits = cirq.LineQubit.range(6)
+        symbol_names = [f'p_{i}' for i in range(n_params)]
+        symbols = [sympy.Symbol(name) for name in symbol_names]
+
+        circuit_batch = []
+        other_batch = []
+        for b_idx in range(batch_size):
+            if b_idx % 2 == 0:
+                circuit_batch.append(cirq.Circuit())
+                other_batch.append(
+                    [cirq.Circuit() for _ in range(inner_dim_size)])
+            else:
+                circuit_batch.append(
+                    self._build_parameterized_circuit(qubits,
+                                                      symbols,
+                                                      used_indices,
+                                                      row_offset=b_idx,
+                                                      reps=2))
+                other_batch.append([
+                    self._build_fixed_circuit(qubits, rng)
+                    for _ in range(inner_dim_size)
+                ])
+
+        programs = util.convert_to_tensor(circuit_batch)
+        other_programs = util.convert_to_tensor(other_batch)
+        symbol_values = rng.uniform(-1.0, 1.0,
+                                    size=(batch_size,
+                                          n_params)).astype(np.float32)
+        prev_grad = rng.uniform(-1.0, 1.0,
+                                size=(batch_size,
+                                      inner_dim_size)).astype(np.float32)
+
+        actual = inner_product_op._inner_product_grad(programs, symbol_names,
+                                                      symbol_values,
+                                                      other_programs, prev_grad)
+        expected = self._row_by_row_grad(programs, symbol_names, symbol_values,
+                                         other_programs, prev_grad)
+        self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+
+        actual_np = actual.numpy()
+        unused_mask = np.ones(n_params, dtype=bool)
+        unused_mask[list(used_indices)] = False
+        for b_idx in range(batch_size):
+            if b_idx % 2 == 0:
+                np.testing.assert_array_equal(
+                    actual_np[b_idx], np.zeros(n_params, dtype=np.complex64))
+            else:
+                np.testing.assert_array_equal(
+                    actual_np[b_idx, unused_mask],
+                    np.zeros(n_params - len(used_indices), dtype=np.complex64))
+
+    def test_compute_small_disjoint_active_symbols_across_split_rows(self):
+        """Checks sparse buffer reset across adjacent split rows."""
+        rng = np.random.default_rng(5051)
+        batch_size = 4
+        inner_dim_size = 17
+        n_params = 32
+        row_used = (
+            (0, 7, n_params - 1),
+            (1, n_params // 2, n_params - 2),
+        )
+        qubits = cirq.LineQubit.range(6)
+        symbol_names = [f'p_{i}' for i in range(n_params)]
+        symbols = [sympy.Symbol(name) for name in symbol_names]
+
+        circuit_batch = [
+            self._build_parameterized_circuit(qubits,
+                                              symbols,
+                                              row_used[b_idx % 2],
+                                              row_offset=b_idx,
+                                              reps=2)
+            for b_idx in range(batch_size)
+        ]
+        other_batch = [[
+            self._build_fixed_circuit(qubits, rng)
+            for _ in range(inner_dim_size)
+        ]
+                       for _ in range(batch_size)]
+
+        programs = util.convert_to_tensor(circuit_batch)
+        other_programs = util.convert_to_tensor(other_batch)
+        symbol_values = rng.uniform(-1.0, 1.0,
+                                    size=(batch_size,
+                                          n_params)).astype(np.float32)
+        prev_grad = rng.uniform(-1.0, 1.0,
+                                size=(batch_size,
+                                      inner_dim_size)).astype(np.float32)
+
+        actual = inner_product_op._inner_product_grad(programs, symbol_names,
+                                                      symbol_values,
+                                                      other_programs, prev_grad)
+        expected = self._row_by_row_grad(programs, symbol_names, symbol_values,
+                                         other_programs, prev_grad)
+        self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+
+        actual_np = actual.numpy()
+        for b_idx in range(batch_size):
+            active = row_used[b_idx % 2]
+            unused_mask = np.ones(n_params, dtype=bool)
+            unused_mask[list(active)] = False
+            np.testing.assert_array_equal(
+                actual_np[b_idx, unused_mask],
+                np.zeros(n_params - len(active), dtype=np.complex64))
 
 
 if __name__ == "__main__":

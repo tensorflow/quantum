@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -352,7 +353,9 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
     using StateSpace = Simulator::StateSpace;
 
     const int64_t output_dim_internal_size = other_fused_circuits[0].size();
-    const int num_params = output_tensor->dimension(1);
+    const int64_t num_params = output_tensor->dimension(1);
+    const int64_t total_items =
+        static_cast<int64_t>(fused_circuits.size()) * output_dim_internal_size;
 
     // Batch row b owns work items [b * M, (b + 1) * M), where M is
     // output_dim_internal_size. ParallelFor hands each DoWork call a disjoint
@@ -376,15 +379,30 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
       // Row b is solely owned by this call iff
       // ceil(start / M) <= b < floor(end / M).
       const int64_t owned_rows_begin =
-          (start + output_dim_internal_size - 1) / output_dim_internal_size;
+          start == 0 ? 0 : (start - 1) / output_dim_internal_size + 1;
       const int64_t owned_rows_end = end / output_dim_internal_size;
 
       bool row_is_shared = false;
       std::complex<float>* grad_row = nullptr;
       // Lazily allocated on the first gradient write to a shared row.
       std::vector<std::complex<float>> partial_grad;
-      std::vector<char> is_touched;
+      std::vector<uint8_t> is_touched;
       std::vector<int> touched;
+      auto add_grad = [&](int loc, std::complex<float> grad) {
+        if (!row_is_shared) {
+          grad_row[loc] += grad;
+          return;
+        }
+        if (partial_grad.empty()) {
+          partial_grad.assign(num_params, std::complex<float>(0.0f, 0.0f));
+          is_touched.assign(num_params, 0);
+        }
+        if (!is_touched[loc]) {
+          is_touched[loc] = 1;
+          touched.push_back(loc);
+        }
+        partial_grad[loc] += grad;
+      };
       auto flush_partial_grad = [&](int64_t row) {
         if (touched.empty()) {
           return;
@@ -421,9 +439,8 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
           }
           row_is_shared = cur_batch_index < owned_rows_begin ||
                           cur_batch_index >= owned_rows_end;
-          if (!row_is_shared) {
-            grad_row = &(*output_tensor)(cur_batch_index, 0);
-          }
+          grad_row =
+              row_is_shared ? nullptr : &(*output_tensor)(cur_batch_index, 0);
 
           // We've run into a new state vector we must compute.
           // Only compute a new state vector when we have to.
@@ -509,24 +526,11 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
             // parameter-shift we need to apply a single `gradient_gate`
             // per a symbol.
             std::complex<double> result = ss.InnerProduct(scratch2, scratch);
-            const std::complex<float> grad =
+            add_grad(
+                loc,
                 downstream_grads[cur_batch_index][cur_internal_index] *
-                std::complex<float>(static_cast<float>(result.real()),
-                                    static_cast<float>(result.imag()));
-            if (!row_is_shared) {
-              grad_row[loc] += grad;
-            } else {
-              if (partial_grad.empty()) {
-                partial_grad.assign(num_params,
-                                    std::complex<float>(0.0f, 0.0f));
-                is_touched.assign(num_params, 0);
-              }
-              if (!is_touched[loc]) {
-                is_touched[loc] = 1;
-                touched.push_back(loc);
-              }
-              partial_grad[loc] += grad;
-            }
+                    std::complex<float>(static_cast<float>(result.real()),
+                                        static_cast<float>(result.imag())));
           }
           ApplyGateDagger(sim, cur_gate, scratch);
         }
@@ -540,7 +544,7 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
     const int64_t num_cycles =
         200 * (int64_t(1) << static_cast<int64_t>(max_num_qubits));
     context->device()->tensorflow_cpu_worker_threads()->workers->ParallelFor(
-        fused_circuits.size() * output_dim_internal_size, num_cycles, DoWork);
+        total_items, num_cycles, DoWork);
   }
 };
 
