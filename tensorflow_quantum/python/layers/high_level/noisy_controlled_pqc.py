@@ -66,7 +66,9 @@ class NoisyControlledPQC(tf.keras.layers.Layer):
     be supported with advanced usage of the `tfq.layers.Expectation` layer with
     backend='noisy'). Just like `ControlledPQC` it is possible to specify
     multiple readout operations and switch to sample based expectation
-    calculation based on measured bitstrings instead of analytic calculation:
+    calculation based on measured bitstrings instead of analytic calculation
+    (each trajectory is reused across `operators`, with one independent shot
+    drawn per operator and non-identity Pauli term, even when they commute):
 
 
     >>> bit = cirq.GridQubit(0, 0)
@@ -158,9 +160,9 @@ class NoisyControlledPQC(tf.keras.layers.Layer):
             used as observables at the end of the model circuit.
         repetitions: Python `int` indicating how many trajectories to use
             when estimating expectation values.
-        sample_based: Python `bool` indicating whether to use sampling to
-            estimate expectations or analytic calculations with each
-            trajectory.
+        sample_based: Python `bool` indicating whether each trajectory uses
+            sampling (one independent shot per operator and non-identity
+            Pauli term, even when they commute) or analytic calculations.
         differentiator: Optional `tfq.differentiator` object to specify how
             gradients of `model_circuit` should be calculated.
         """

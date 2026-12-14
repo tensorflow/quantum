@@ -343,8 +343,9 @@ def get_sampled_expectation_op(
     This function produces a non-differentiable TF op that will calculate
     batches of expectation values given tensor batches of `cirq.Circuit`s,
     parameter values, and `cirq.PauliSum` operators to measure.
-    Expectation is estimated by taking num_samples shots per term in the
-    corresponding PauliSum.
+    Expectation is estimated by drawing `num_samples` independent shots per
+    non-identity Pauli term in each operator, even when operators or terms
+    commute.
 
 
     >>> # Simulate circuits with C++.

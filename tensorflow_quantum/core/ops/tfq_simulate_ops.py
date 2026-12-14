@@ -104,8 +104,9 @@ def tfq_simulate_sampled_expectation(programs, symbol_names, symbol_values,
 
     Simulate the final state of `programs` given `symbol_values` are placed
     inside of the symbols with the name in `symbol_names` in each circuit.
-    Them, sample the resulting state `num_samples` times and use these samples
-    to compute expectation values of the given `pauli_sums`.
+    Then draw `num_samples` independent measurement samples per non-identity
+    Pauli term in each operator of `pauli_sums` (even when operators or terms
+    commute) to estimate the expectation values.
 
     Args:
         programs: `tf.Tensor` of strings with shape [batch_size] containing

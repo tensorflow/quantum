@@ -34,8 +34,9 @@ class PQC(tf.keras.layers.Layer):
         operators (Union[cirq.PauliSum, cirq.PauliString, list]):
             Observable(s) to measure.
         repetitions (Optional[int]):
-            Number of measurement repetitions. If None, analytic
-            expectation is used.
+            Number of independent measurement shots per non-identity Pauli
+            term of each operator (even when operators or terms commute).
+            If None, analytic expectation is used.
         backend (Union[str, cirq.Sampler,
             cirq.sim.simulator.SimulatesExpectationValues]):
             Backend simulator.
@@ -185,8 +186,9 @@ class PQC(tf.keras.layers.Layer):
             used as the model which will be fed quantum data inputs.
         operators: `cirq.PauliSum` or Python `list` of `cirq.PauliSum` objects
             used as observables at the end of the model circuit.
-        repetitions: Optional Python `int` indicating how many samples to use
-            when estimating expectation values.  If `None` analytic expectation
+        repetitions: Optional Python `int` indicating how many independent
+            samples to draw per non-identity Pauli term of each operator (even
+            when operators or terms commute). If `None` analytic expectation
             calculation is used.
         backend: Optional Backend to use to simulate states. Defaults to
             the noiseless TensorFlow simulator, however users may also
