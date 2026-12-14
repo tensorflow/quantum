@@ -55,6 +55,16 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
                 tensorflow::errors::InvalidArgument(absl::StrCat(
                     "Expected 5 inputs, got ", num_inputs, " inputs.")));
 
+    OP_REQUIRES(context, context->input(0).dims() == 1,
+                tensorflow::errors::InvalidArgument(
+                    absl::StrCat("programs must be rank 1. Got rank ",
+                                 context->input(0).dims(), ".")));
+
+    OP_REQUIRES(context, context->input(1).dims() == 1,
+                tensorflow::errors::InvalidArgument(
+                    absl::StrCat("symbol_names must be rank 1. Got rank ",
+                                 context->input(1).dims(), ".")));
+
     OP_REQUIRES(
         context, context->input(3).dims() == 2,
         tensorflow::errors::InvalidArgument(absl::StrCat(
@@ -92,7 +102,9 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
                     "Number of circuits and symbol_values do not match. Got ",
                     programs.size(), " circuits and ", maps.size(),
                     " symbol values.")));
-    OP_REQUIRES(context, output_dim_symbol_size == maps[0].size(),
+    // An empty batch has no symbol maps to compare against.
+    OP_REQUIRES(context,
+                maps.empty() || output_dim_symbol_size == maps[0].size(),
                 tensorflow::errors::InvalidArgument(absl::StrCat(
                     "Number of symbols and symbol maps do not match. Got ",
                     output_dim_symbol_size, " symbols and ", maps[0].size(),
@@ -181,13 +193,22 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
                     downstream_grads.size(), " gradients and ", programs.size(),
                     " circuits.")));
 
-    OP_REQUIRES(context, downstream_grads[0].size() == output_dim_internal_size,
+    // Use the tensor shape rather than downstream_grads[0] so that this check
+    // also works (and does not read out of bounds) when the batch is empty.
+    const size_t num_grad_entries = context->input(4).dim_size(1);
+    OP_REQUIRES(context, num_grad_entries == output_dim_internal_size,
                 tensorflow::errors::InvalidArgument(absl::StrCat(
                     "Number of gradients and other_programs do not match. Got ",
-                    downstream_grads[0].size(), " gradient entries and ",
+                    num_grad_entries, " gradient entries and ",
                     output_dim_internal_size, " other programs.")));
 
     output_tensor.setZero();
+
+    // With no circuits or no other_programs, the gradient is all zeros.
+    // Returning here also keeps ComputeSmall from indexing an empty vector.
+    if (programs.empty() || output_dim_internal_size == 0) {
+      return;
+    }
 
     // Cross reference with standard google cloud compute instances
     // Memory ~= 2 * num_threads * (2 * 64 * 2 ** num_qubits in circuits)
@@ -331,6 +352,8 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
     using StateSpace = Simulator::StateSpace;
 
     const int output_dim_internal_size = other_fused_circuits[0].size();
+    const int num_params = output_tensor->dimension(1);
+    std::vector<absl::Mutex> locks(fused_circuits.size());
 
     auto DoWork = [&](int64_t start, int64_t end) {
       int64_t old_batch_index = -2;
@@ -378,6 +401,9 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
         }
         // now sv is |psi>, scratch is |phi>
         // Start adjoint differentiation.
+        // Accumulate gradients into a thread-local vector for this item to
+        // avoid fine-grained lock contention during inner product calculation.
+        std::vector<std::complex<float>> local_grad(num_params, {0.0f, 0.0f});
         ss.Copy(sv, sv_adj);
         for (int l = partial_fused_circuits[cur_batch_index].size() - 1; l >= 0;
              l--) {
@@ -435,12 +461,18 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
             // parameter-shift we need to apply a single `gradient_gate`
             // per a symbol.
             std::complex<double> result = ss.InnerProduct(scratch2, scratch);
-            (*output_tensor)(cur_batch_index, loc) +=
+            local_grad[loc] +=
                 (downstream_grads[cur_batch_index][cur_internal_index] *
                  std::complex<float>(static_cast<float>(result.real()),
                                      static_cast<float>(result.imag())));
           }
           ApplyGateDagger(sim, cur_gate, scratch);
+        }
+        {
+          absl::MutexLock lock_guard(&locks[cur_batch_index]);
+          for (int loc = 0; loc < num_params; loc++) {
+            (*output_tensor)(cur_batch_index, loc) += local_grad[loc];
+          }
         }
         old_batch_index = cur_batch_index;
       }

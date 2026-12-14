@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <string>
 
 #include "../qsim/lib/circuit.h"
@@ -95,7 +96,8 @@ class TfqSimulateStateOp : public tensorflow::OpKernel {
     const size_t output_dim_size = maps.size();
     tensorflow::TensorShape output_shape;
     output_shape.AddDim(output_dim_size);
-    output_shape.AddDim(uint64_t(1) << max_num_qubits);
+    OP_REQUIRES_OK(context,
+                   output_shape.AddDimWithStatus(int64_t{1} << max_num_qubits));
 
     tensorflow::Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, output_shape, &output));
@@ -153,15 +155,13 @@ class TfqSimulateStateOp : public tensorflow::OpKernel {
       // tensors.
       auto copy_f = [i, nq, &output_tensor, &ss, &sv](uint64_t start,
                                                       uint64_t end) {
-        uint64_t crossover = uint64_t(1) << nq;
-        uint64_t upper = std::min(end, crossover);
-
-        if (start < crossover) {
-          for (uint64_t j = 0; j < upper; j++) {
-            (*output_tensor)(i, j) = ss.GetAmpl(sv, j);
-          }
+        const uint64_t crossover = uint64_t{1} << nq;
+        const uint64_t copy_end = std::min(end, crossover);
+        for (uint64_t j = start; j < copy_end; j++) {
+          (*output_tensor)(i, j) = ss.GetAmpl(sv, j);
         }
-        for (uint64_t j = upper; j < end; j++) {
+        const uint64_t pad_start = std::max(start, crossover);
+        for (uint64_t j = pad_start; j < end; j++) {
           (*output_tensor)(i, j) = std::complex<float>(-2, 0);
         }
       };
