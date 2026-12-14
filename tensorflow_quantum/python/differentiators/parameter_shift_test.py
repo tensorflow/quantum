@@ -30,6 +30,7 @@ import cirq
 from tensorflow_quantum.python import util
 from tensorflow_quantum.python.differentiators import parameter_shift
 from tensorflow_quantum.core.ops import circuit_execution_ops
+from tensorflow_quantum.core.ops import tfq_utility_ops
 
 
 def _simple_op_inputs():
@@ -201,6 +202,77 @@ class ParameterShiftTest(tf.test.TestCase, parameterized.TestCase):
                             test_batch_weights,
                             atol=1e-5)
         self.assertAllEqual(expected_batch_mapper, test_batch_mapper)
+
+    def test_parameter_shift_pisp_numeric_exponent(self):
+        """Test ParameterShift gradients for PISP with numeric exponents."""
+        q0, q1, q2 = cirq.GridQubit.rect(1, 3)
+        alpha, beta = sympy.symbols('alpha beta')
+        ps_op = parameter_shift.ParameterShift().generate_differentiable_op(
+            analytic_op=circuit_execution_ops.get_expectation_op())
+        beta_val = 0.72
+
+        base_prep = [cirq.rx(0.73)(q0), cirq.ry(-0.91)(q1)]
+        base_psum = 0.7 * cirq.X(q0) * cirq.Z(q1) + 0.9 * cirq.Y(q0) * cirq.X(
+            q1)
+
+        # 1. Numeric exponent (uncontrolled).
+        c_num = cirq.Circuit(
+            base_prep,
+            cirq.PhasedISwapPowGate(phase_exponent=1.3 * beta,
+                                    exponent=-0.75).on(q0, q1))
+        # 2. Controlled PISP with numeric exponent (X on control couples
+        # |0> and |1> subspaces, checking global_shift and controls).
+        c_ctrl = cirq.Circuit(
+            base_prep + [cirq.rx(1.15)(q2)],
+            cirq.PhasedISwapPowGate(phase_exponent=1.3 * beta,
+                                    exponent=0.5).on(q0, q1).controlled_by(q2))
+        psum_ctrl = base_psum + 0.6 * cirq.X(q2) * cirq.Y(q0) * cirq.X(q1)
+        # 3. Partially resolved scaled exponent via tfq.resolve_parameters.
+        c_partial = cirq.Circuit(
+            base_prep,
+            cirq.PhasedISwapPowGate(phase_exponent=1.3 * beta,
+                                    exponent=0.7 * alpha).on(q0, q1))
+        resolved_partial = tfq_utility_ops.resolve_parameters(
+            util.convert_to_tensor([c_partial]), tf.constant(['alpha']),
+            tf.constant([[0.5]], dtype=tf.float32))
+
+        cases = [
+            ('numeric', util.convert_to_tensor([c_num]), c_num, [q0, q1],
+             base_psum, {}),
+            ('controlled', util.convert_to_tensor([c_ctrl]), c_ctrl,
+             [q0, q1, q2], psum_ctrl, {}),
+            ('partially_resolved', resolved_partial, c_partial, [q0, q1],
+             base_psum, {
+                 'alpha': 0.5
+             }),
+        ]
+        for name, programs, ref_circuit, qubits, psum, fixed in cases:
+            with self.subTest(name=name):
+                symbol_values = tf.constant([[beta_val]], dtype=tf.float32)
+                with tf.GradientTape() as tape:
+                    tape.watch(symbol_values)
+                    exp_val = ps_op(programs, tf.constant(['beta']),
+                                    symbol_values,
+                                    util.convert_to_tensor([[psum]]))
+                grad = tape.gradient(exp_val, symbol_values)
+                qubit_map = {q: i for i, q in enumerate(qubits)}
+
+                def eval_exp(val):
+                    resolved = cirq.resolve_parameters(ref_circuit, {
+                        **fixed,
+                        'beta': val,
+                    })
+                    state = cirq.Simulator(dtype=np.complex128).simulate(
+                        resolved, qubit_order=qubits).final_state_vector
+                    return psum.expectation_from_state_vector(state,
+                                                              qubit_map).real
+
+                eps = 1e-5
+                ref_grad = (eval_exp(beta_val + eps) -
+                            eval_exp(beta_val - eps)) / (2.0 * eps)
+                self.assertGreater(abs(ref_grad), 1e-2)
+                self.assertAllClose(exp_val, [[eval_exp(beta_val)]], atol=1e-5)
+                self.assertAllClose(grad, [[ref_grad]], atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

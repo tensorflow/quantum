@@ -15,6 +15,7 @@
 """Test for ParameterShift specific C++ ops."""
 # Remove PYTHONPATH collisions for protobuf.
 # pylint: disable=wrong-import-position
+import math
 import sys
 
 NEW_PATH = [x for x in sys.path if 'com_google_protobuf' not in x]
@@ -426,6 +427,170 @@ class PSDecomposeTest(tf.test.TestCase):
                 del proto.circuit.moments[0].operations[0].args[key]
                 with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
                                             f'Could not find arg: {key} in op'):
+                    tfq_ps_util_ops.tfq_ps_decompose(
+                        tf.constant([proto.SerializeToString()]))
+
+    def test_phased_iswap_numeric_exponent(self):
+        """Test PISP decomposition with numeric exponent and symbolic phase."""
+        q0, q1, c0 = cirq.GridQubit.rect(1, 3)
+        beta = sympy.Symbol('beta')
+
+        for exp_val in (1.0, -0.75, 0.0):
+            circuit = cirq.Circuit(
+                cirq.PhasedISwapPowGate(phase_exponent=0.73 * beta,
+                                        exponent=exp_val).on(q0, q1))
+            raw = tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([circuit]))
+            decomposed = util.from_tensor(raw)[0]
+            self.assertEqual(cirq.parameter_names(decomposed), {'beta'})
+            self.assertLen(decomposed.moments, 6)
+            for moment_idx, gate_cls in ((2, cirq.XXPowGate), (3,
+                                                               cirq.YYPowGate)):
+                gate = decomposed.moments[moment_idx].operations[0].gate
+                self.assertIsInstance(gate, gate_cls)
+                self.assertFalse(cirq.is_parameterized(gate))
+                self.assertAllClose(gate.exponent, -0.5 * exp_val, atol=1e-5)
+                self.assertAllClose(gate.global_shift, -0.5, atol=1e-5)
+            if exp_val == 0.0:
+                out_proto = program_pb2.Program()
+                out_proto.ParseFromString(raw.numpy()[0])
+                val = out_proto.circuit.moments[2].operations[0].args[
+                    'exponent'].arg_value.float_value
+                self.assertEqual(math.copysign(1.0, val), 1.0)
+            self.assertAllClose(
+                cirq.unitary(cirq.resolve_parameters(circuit, {'beta': 0.72})),
+                cirq.unitary(cirq.resolve_parameters(decomposed,
+                                                     {'beta': 0.72})),
+                atol=1e-5)
+
+        # Controlled PISP preserves controls; constant PISP stays undecomposed.
+        controlled = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=0.73 * beta,
+                                    exponent=0.5).on(q0, q1).controlled_by(
+                                        c0, control_values=[0]))
+        dec_ctrl = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([controlled])))[0]
+        self.assertEqual(cirq.parameter_names(dec_ctrl), {'beta'})
+        for moment in dec_ctrl:
+            self.assertEqual(moment.operations[0].controls, (c0,))
+            self.assertEqual(moment.operations[0].control_values,
+                             cirq.ProductOfSums([[0]]))
+        self.assertAllClose(
+            cirq.unitary(cirq.resolve_parameters(controlled, {'beta': 0.58})),
+            cirq.unitary(cirq.resolve_parameters(dec_ctrl, {'beta': 0.58})),
+            atol=1e-5)
+
+        const_circuit = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=0.37,
+                                    exponent=0.5).on(q0, q1))
+        dec_const = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                util.convert_to_tensor([const_circuit])))[0]
+        self.assertLen(dec_const.moments, 1)
+        self.assertIsInstance(dec_const.moments[0].operations[0].gate,
+                              cirq.PhasedISwapPowGate)
+
+    def test_iswap_and_pisp_proto_edge_cases(self):
+        """Test scalar folding, double_value, missing scalar, and errors."""
+        q0, q1 = cirq.GridQubit.rect(1, 2)
+        alpha, beta = sympy.symbols('alpha beta')
+
+        # Partially resolved PISP with non-unit scalar and double_value.
+        orig = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.7 * alpha).on(q0, q1))
+        expected = cirq.resolve_parameters(orig, {'alpha': 0.5, 'beta': 0.72})
+        for field in ('float_value', 'double_value'):
+            proto = serializer.serialize_circuit(orig)
+            op = proto.circuit.moments[0].operations[0]
+            setattr(op.args['exponent'].arg_value, field, 0.5)
+            if field == 'double_value':
+                op.args['exponent_scalar'].arg_value.double_value = 0.7
+            decomposed = util.from_tensor(
+                tfq_ps_util_ops.tfq_ps_decompose(
+                    tf.constant([proto.SerializeToString()])))[0]
+            self.assertEqual(cirq.parameter_names(decomposed), {'beta'})
+            self.assertAllClose(
+                cirq.unitary(expected),
+                cirq.unitary(cirq.resolve_parameters(decomposed,
+                                                     {'beta': 0.72})),
+                atol=1e-5)
+
+        # Missing exponent_scalar and control metadata on ISP default cleanly.
+        isp_circuit = cirq.Circuit(cirq.ISwapPowGate(exponent=alpha).on(q0, q1))
+        proto_min = serializer.serialize_circuit(isp_circuit)
+        op_min = proto_min.circuit.moments[0].operations[0]
+        for key in ('exponent_scalar', 'control_qubits', 'control_values'):
+            del op_min.args[key]
+        dec_isp = util.from_tensor(
+            tfq_ps_util_ops.tfq_ps_decompose(
+                tf.constant([proto_min.SerializeToString()])))[0]
+        self.assertAllClose(
+            cirq.unitary(cirq.resolve_parameters(isp_circuit, {'alpha': 0.41})),
+            cirq.unitary(cirq.resolve_parameters(dec_isp, {'alpha': 0.41})),
+            atol=1e-5)
+
+        # Malformed, overflowing, and non-finite protos across PISP and ISP.
+        base_pisp = cirq.Circuit(
+            cirq.PhasedISwapPowGate(phase_exponent=beta,
+                                    exponent=0.5).on(q0, q1))
+
+        def _make_proto(circuit, mutator):
+            proto = serializer.serialize_circuit(circuit)
+            mutator(proto.circuit.moments[0].operations[0].args)
+            return proto
+
+        def _set_product_overflow(args):
+            args['exponent'].arg_value.double_value = 1e200
+            args['exponent_scalar'].arg_value.double_value = 1e200
+
+        invalid_cases = [
+            ('unset_exponent',
+             _make_proto(base_pisp, lambda a: a['exponent'].Clear()),
+             'Unsupported arg type for exponent'),
+            ('func_exponent',
+             _make_proto(base_pisp,
+                         lambda a: setattr(a['exponent'].func, 'type', 'add')),
+             'Unsupported arg type for exponent'),
+            ('string_exponent',
+             _make_proto(
+                 base_pisp, lambda a: setattr(a['exponent'].arg_value,
+                                              'string_value', 'bad')),
+             'Expected float or double arg value'),
+            ('symbol_scalar',
+             _make_proto(
+                 base_pisp,
+                 lambda a: setattr(a['exponent_scalar'], 'symbol', 's')),
+             'Expected numeric arg value for exponent_scalar'),
+            ('overflow_double',
+             _make_proto(
+                 base_pisp,
+                 lambda a: setattr(a['exponent'].arg_value, 'double_value',
+                                   1e300)), 'overflows float range'),
+            ('overflow_product_to_inf',
+             _make_proto(base_pisp, _set_product_overflow),
+             'is non-finite or overflows float range'),
+            ('nan_exponent',
+             _make_proto(
+                 base_pisp,
+                 lambda a: setattr(a['exponent'].arg_value, 'float_value',
+                                   float('nan'))),
+             'is non-finite or overflows float range'),
+            ('isp_empty_symbol',
+             _make_proto(isp_circuit,
+                         lambda a: setattr(a['exponent'], 'symbol', '')),
+             'Empty symbol name in arg: exponent'),
+            ('isp_inf_scalar',
+             _make_proto(
+                 isp_circuit, lambda a: setattr(a['exponent_scalar'].arg_value,
+                                                'float_value', float('inf'))),
+             'is non-finite or overflows float range'),
+        ]
+        for name, proto, regex in invalid_cases:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                            regex):
                     tfq_ps_util_ops.tfq_ps_decompose(
                         tf.constant([proto.SerializeToString()]))
 
