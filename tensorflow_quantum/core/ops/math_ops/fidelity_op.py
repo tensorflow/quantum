@@ -17,6 +17,55 @@ import tensorflow as tf
 from tensorflow_quantum.core.ops.math_ops import inner_product_op
 
 
+def _static_num_params(symbol_names, symbol_values):
+    """Returns the number of symbols if known at trace time, else None."""
+    if symbol_values.shape.rank == 2 and symbol_values.shape[1] is not None:
+        return symbol_values.shape[1]
+    if symbol_names.shape.rank == 1:
+        return symbol_names.shape[0]
+    return None
+
+
+def _fidelity_grad_nonempty(programs, symbol_names, symbol_values,
+                            other_programs, ip, dy):
+    """Returns d(sum(dy * |ip|^2))/d(symbol_values) for n_params > 0."""
+    # For z = ip = u + i*v and g = dz/dtheta = a + i*b,
+    # d(|z|^2)/dtheta = 2 * Re(conj(z) * g) = 2 * (u*a + v*b).
+    # TfqInnerProductGrad only accepts real float32 weights, so
+    # backpropagate the real and imaginary weights separately.
+    f32_dy = tf.cast(dy, tf.float32)
+    real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+        programs, symbol_names, symbol_values, other_programs,
+        f32_dy * tf.math.real(ip))
+    imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+        programs, symbol_names, symbol_values, other_programs,
+        f32_dy * tf.math.imag(ip))
+    return 2.0 * (tf.math.real(real_grad) + tf.math.imag(imag_grad))
+
+
+def _fidelity_grad(programs, symbol_names, symbol_values, other_programs, ip,
+                   dy):
+    """Computes the fidelity VJP, handling the zero-symbol case."""
+    args = (programs, symbol_names, symbol_values, other_programs, ip, dy)
+    n_params = _static_num_params(symbol_names, symbol_values)
+    if n_params == 0:
+        result = tf.zeros_like(symbol_values, dtype=tf.float32)
+    elif n_params is not None:
+        result = _fidelity_grad_nonempty(*args)
+    else:
+        # TfqInnerProductGrad rejects n_params == 0, so dispatch at run time.
+        # Stopping gradients inside the false branch keeps cond_v2 from tracing
+        # _IfGrad through TfqInnerProductGrad (which has no gradient) under
+        # persistent or nested tapes.
+        is_empty = tf.equal(tf.size(symbol_names), 0)
+        result = tf.cond(
+            is_empty, lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
+            lambda: tf.stop_gradient(_fidelity_grad_nonempty(*args)))
+    if symbol_values.shape.rank is not None:
+        result = tf.ensure_shape(result, symbol_values.shape)
+    return result
+
+
 @tf.custom_gradient
 def _fidelity_f32(programs, symbol_names, symbol_values, other_programs):
     """Differentiable fidelity helper operating on float32 symbol values."""
@@ -27,43 +76,11 @@ def _fidelity_f32(programs, symbol_names, symbol_values, other_programs):
             programs, symbol_names, symbol_values, other_programs))
 
     def grad(dy):
-
-        def _true_grad():
-            # For z = ip = u + i*v and g = dz/dtheta = a + i*b,
-            # d(|z|^2)/dtheta = 2 * Re(conj(z) * g) = 2 * (u*a + v*b).
-            # TfqInnerProductGrad only accepts real float32 weights, so
-            # backpropagate the real and imaginary weights separately.
-            f32_dy = tf.cast(dy, tf.float32)
-            real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
-                programs, symbol_names, symbol_values, other_programs,
-                f32_dy * tf.math.real(ip))
-            imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
-                programs, symbol_names, symbol_values, other_programs,
-                f32_dy * tf.math.imag(ip))
-            return 2.0 * (tf.math.real(real_grad) + tf.math.imag(imag_grad))
-
-        n_params = (symbol_values.shape[1]
-                    if symbol_values.shape.rank == 2 else None)
-        if n_params is None and symbol_names.shape.rank == 1:
-            n_params = symbol_names.shape[0]
-        if n_params == 0:
-            inner_prod_grad = tf.zeros_like(symbol_values, dtype=tf.float32)
-        elif n_params is not None and n_params > 0:
-            inner_prod_grad = _true_grad()
-        else:
-            # TfqInnerProductGrad rejects n_params == 0, so dispatch at run
-            # time. Stopping gradients inside the false branch keeps cond_v2
-            # from tracing _IfGrad through TfqInnerProductGrad (which has no
-            # gradient) under persistent or nested tapes.
-            ret_zero = tf.equal(tf.size(symbol_names), 0)
-            inner_prod_grad = tf.cond(
-                ret_zero,
-                lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
-                lambda: tf.stop_gradient(_true_grad()))
-        if symbol_values.shape.rank is not None:
-            inner_prod_grad = tf.ensure_shape(inner_prod_grad,
-                                              symbol_values.shape)
-        return [None, None, inner_prod_grad, None]
+        return [
+            None, None,
+            _fidelity_grad(programs, symbol_names, symbol_values,
+                           other_programs, ip, dy), None
+        ]
 
     return tf.math.abs(ip)**2, grad
 

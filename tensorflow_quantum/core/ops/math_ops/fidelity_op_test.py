@@ -357,6 +357,25 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         return (programs, symbol_names, sv_f32, other_programs, weights,
                 grad_ref)
 
+    def test_static_num_params(self):
+        """Tests _static_num_params on known, partial, and unknown shapes."""
+        # pylint: disable=protected-access
+        cases = [
+            ([3], [2, 3], 3),
+            ([0], [2, 0], 0),
+            ([3], [None, None], 3),
+            ([2], None, 2),
+            ([None], [None, None], None),
+            (None, None, None),
+        ]
+        for names_shape, values_shape, expected in cases:
+            names_spec = tf.TensorSpec(names_shape, tf.string)
+            values_spec = tf.TensorSpec(values_shape, tf.float32)
+            self.assertEqual(
+                fidelity_op._static_num_params(names_spec, values_spec),
+                expected)
+        # pylint: enable=protected-access
+
     def test_gradient_persistent_tape_variable(self):
         """Tests persistent tapes with Tensor and @tf.function tf.Variable."""
         (programs, symbol_names, sv_f32, other_programs, weights,
