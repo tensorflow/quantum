@@ -51,11 +51,15 @@ def _fidelity_f32(programs, symbol_names, symbol_values, other_programs):
         elif n_params is not None and n_params > 0:
             inner_prod_grad = _true_grad()
         else:
+            # TfqInnerProductGrad rejects n_params == 0, so dispatch at run
+            # time. Stopping gradients inside the false branch keeps cond_v2
+            # from tracing _IfGrad through TfqInnerProductGrad (which has no
+            # gradient) under persistent or nested tapes.
             ret_zero = tf.equal(tf.size(symbol_names), 0)
             inner_prod_grad = tf.cond(
                 ret_zero,
                 lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
-                _true_grad)
+                lambda: tf.stop_gradient(_true_grad()))
         if symbol_values.shape.rank is not None:
             inner_prod_grad = tf.ensure_shape(inner_prod_grad,
                                               symbol_values.shape)
@@ -106,6 +110,9 @@ def fidelity(programs, symbol_names, symbol_values, other_programs):
     Note: `other_programs` must not contain any free symbols. These can
         be resolved beforehand with `tfq.resolve_parameters`.
 
+    Note: Only first-order gradients with respect to `symbol_values` are
+        supported.
+
     Args:
         programs: `tf.Tensor` of strings with shape [batch_size] containing
             the string representations of the circuits
@@ -128,6 +135,7 @@ def fidelity(programs, symbol_names, symbol_values, other_programs):
     """
     programs = tf.convert_to_tensor(programs, dtype=tf.string)
     symbol_names = tf.convert_to_tensor(symbol_names, dtype=tf.string)
-    f32_vals = tf.cast(symbol_values, tf.float32)
+    # Read variables once so the custom gradient sees a forward-time snapshot.
+    f32_vals = tf.cast(tf.convert_to_tensor(symbol_values), tf.float32)
     other_programs = tf.convert_to_tensor(other_programs, dtype=tf.string)
     return _fidelity_f32(programs, symbol_names, f32_vals, other_programs)

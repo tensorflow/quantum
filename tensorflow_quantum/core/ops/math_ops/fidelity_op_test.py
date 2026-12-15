@@ -370,7 +370,22 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertAllClose(grad_var, grad_tensor, atol=1e-5)
         self.assertDTypeEqual(grad_var, tf.float32.as_numpy_dtype)
 
-        # Verify dynamic and unknown-rank traces exercise the tf.cond fallback.
+        # Verify eager float32 Variables are snapshotted at forward time and
+        # persistent tapes support multiple gradient calls.
+        var_eager = tf.Variable(sv_f32)
+        with tf.GradientTape(persistent=True) as tape:
+            fid = fidelity_op.fidelity(programs, symbol_names, var_eager,
+                                       other_programs)
+        var_eager.assign([[0.91, 0.42]])
+        for _ in range(2):
+            self.assertAllClose(tape.gradient(fid,
+                                              var_eager,
+                                              output_gradients=weights),
+                                grad_tensor,
+                                atol=1e-5)
+        del tape
+
+        # Verify dynamic traces exercise the tf.cond fallback.
         @tf.function(input_signature=[
             tf.TensorSpec(shape=[None], dtype=tf.string),
             tf.TensorSpec(shape=[None], dtype=tf.string),
@@ -391,6 +406,26 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
                                    other_programs)
         self.assertShapeEqual(np.zeros((1, 0)), grad_dyn_zero)
 
+        # Verify the tf.cond fallback under an outer persistent tape with an
+        # unknown-rank Variable.
+        var_dyn = tf.Variable(sv_f32, shape=tf.TensorShape(None))
+
+        @tf.function(input_signature=[
+            tf.TensorSpec(shape=[None], dtype=tf.string),
+        ])
+        def fn_dynamic_var(sn):
+            return fidelity_op.fidelity(programs, sn, var_dyn, other_programs)
+
+        with tf.GradientTape(persistent=True) as tape:
+            fid = fn_dynamic_var(symbol_names)
+        self.assertAllClose(tape.gradient(fid,
+                                          var_dyn,
+                                          output_gradients=weights),
+                            grad_tensor,
+                            atol=1e-5)
+        del tape
+
+        # Verify unknown-rank values take n_params from static symbol_names.
         @tf.function(input_signature=[
             tf.TensorSpec(shape=None, dtype=tf.float32),
         ])
