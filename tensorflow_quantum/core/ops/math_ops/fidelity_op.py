@@ -31,39 +31,58 @@ def _fidelity_grad_nonempty(programs, symbol_names, symbol_values,
     """Returns d(sum(dy * |ip|^2))/d(symbol_values) for n_params > 0."""
     # For z = ip = u + i*v and g = dz/dtheta = a + i*b,
     # d(|z|^2)/dtheta = 2 * Re(conj(z) * g) = 2 * (u*a + v*b).
-    # TfqInnerProductGrad only accepts real float32 weights, so
-    # backpropagate the real and imaginary weights separately.
+    # Cast before converting to a dense Tensor so IndexedSlices values are cast
+    # to float32 and densified once instead of once per real/imag weight.
     f32_dy = tf.convert_to_tensor(tf.cast(dy, tf.float32))
-    real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
-        programs, symbol_names, symbol_values, other_programs,
-        f32_dy * tf.math.real(ip))
-    imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
-        programs, symbol_names, symbol_values, other_programs,
-        f32_dy * tf.math.imag(ip))
+    if ip.shape.rank == 2 and ip.shape[1] == 1:
+        # With one target circuit per batch item, there is no sum over j, so
+        # one C++ gradient call suffices. Broadcast scalar or unit-axis dy to
+        # match the elementwise multiplication path.
+        if not (f32_dy.shape.is_fully_defined() and f32_dy.shape == ip.shape):
+            f32_dy = tf.broadcast_to(f32_dy, tf.shape(ip))
+        ip_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+            programs, symbol_names, symbol_values, other_programs, f32_dy)
+        grad = (tf.math.real(ip) * tf.math.real(ip_grad) +
+                tf.math.imag(ip) * tf.math.imag(ip_grad))
+    else:
+        # TfqInnerProductGrad only accepts real float32 weights, so
+        # backpropagate the real and imaginary weights separately.
+        real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+            programs, symbol_names, symbol_values, other_programs,
+            f32_dy * tf.math.real(ip))
+        imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
+            programs, symbol_names, symbol_values, other_programs,
+            f32_dy * tf.math.imag(ip))
+        grad = tf.math.real(real_grad) + tf.math.imag(imag_grad)
     # TfqInnerProductGrad has no registered gradient, so stop gradients here to
     # keep nested tapes consistent across static and dynamic shapes (returning
     # None) and prevent cond_v2 from tracing _IfGrad under persistent tapes.
-    return tf.stop_gradient(2.0 *
-                            (tf.math.real(real_grad) + tf.math.imag(imag_grad)))
+    return tf.stop_gradient(2.0 * grad)
 
 
 def _fidelity_grad(programs, symbol_names, symbol_values, other_programs, ip,
                    dy):
-    """Computes the fidelity VJP, handling the zero-symbol case."""
-    args = (programs, symbol_names, symbol_values, other_programs, ip, dy)
+    """Computes the fidelity VJP, handling zero-size inputs."""
     n_params = _static_num_params(symbol_names, symbol_values)
-    if n_params == 0:
-        result = tf.zeros_like(symbol_values, dtype=tf.float32)
-    elif n_params is not None:
-        result = _fidelity_grad_nonempty(*args)
+    has_empty_ip = (ip.shape.rank == 2 and
+                    (ip.shape[0] == 0 or ip.shape[1] == 0))
+    if n_params == 0 or has_empty_ip:
+        return tf.zeros_like(symbol_values, dtype=tf.float32)
+
+    def _compute_nonempty():
+        return _fidelity_grad_nonempty(programs, symbol_names, symbol_values,
+                                       other_programs, ip, dy)
+
+    if n_params is not None:
+        result = _compute_nonempty()
     else:
         # TfqInnerProductGrad rejects n_params == 0, so dispatch at run time.
         is_empty = tf.equal(tf.size(symbol_names), 0)
         result = tf.cond(is_empty,
                          lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
-                         lambda: _fidelity_grad_nonempty(*args))
-    if symbol_values.shape.rank is not None:
-        result = tf.ensure_shape(result, symbol_values.shape)
+                         _compute_nonempty)
+    # Refine static shape because TfqInnerProductGrad leaves dim 1 unknown.
+    result.set_shape(symbol_values.shape)
     return result
 
 

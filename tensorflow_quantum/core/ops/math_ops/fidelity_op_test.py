@@ -22,6 +22,7 @@ sys.path = NEW_PATH
 # pylint: enable=wrong-import-position
 
 import copy
+import typing
 import numpy as np
 from absl.testing import parameterized
 import sympy
@@ -30,6 +31,15 @@ import cirq
 
 from tensorflow_quantum.core.ops.math_ops import fidelity_op
 from tensorflow_quantum.python import util
+
+
+class _FidelityTestInputs(typing.NamedTuple):
+    """Container for 1-qubit fidelity gradient test fixtures."""
+    programs: tf.Tensor
+    symbol_names: tf.Tensor
+    symbol_values: tf.Tensor
+    other_programs: tf.Tensor
+    weights: tf.Tensor
 
 
 class FidelityTest(tf.test.TestCase, parameterized.TestCase):
@@ -250,21 +260,19 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         # dx came from _GRAD_EPS of core/src/adj_util.cc
         dx = 5e-3
         for i in range(batch_size):
+            other_wfs = [cirq.final_state_vector(c) for c in other_batch[i]]
             for k, name in enumerate(symbol_names):
                 if name in resolver_batch[i].param_dict:
                     new_resolver = copy.deepcopy(resolver_batch[i])
                     new_resolver.param_dict[name] += dx
-                    final_circuit_p = cirq.resolve_parameters(
-                        circuit_batch[i], new_resolver)
+                    final_wf_p = cirq.final_state_vector(
+                        cirq.resolve_parameters(circuit_batch[i], new_resolver))
                     new_resolver = copy.deepcopy(resolver_batch[i])
                     new_resolver.param_dict[name] -= dx
-                    final_circuit_m = cirq.resolve_parameters(
-                        circuit_batch[i], new_resolver)
-                    final_wf_p = cirq.final_state_vector(final_circuit_p)
-                    final_wf_m = cirq.final_state_vector(final_circuit_m)
+                    final_wf_m = cirq.final_state_vector(
+                        cirq.resolve_parameters(circuit_batch[i], new_resolver))
                     # Performs central finite difference.
-                    for j in range(inner_dim_size):
-                        internal_wf = cirq.final_state_vector(other_batch[i][j])
+                    for j, internal_wf in enumerate(other_wfs):
                         fid_p = cirq.fidelity(final_wf_p, internal_wf)
                         fid_m = cirq.fidelity(final_wf_m, internal_wf)
                         grad_fid = 0.5 * (fid_p - fid_m) / dx
@@ -331,7 +339,7 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertDTypeEqual(grad_tfq, tf.float32.as_numpy_dtype)
 
     def _single_qubit_fidelity_inputs(self):
-        """Returns 1-qubit fidelity inputs and baseline float32 gradient."""
+        """Returns 1-qubit fidelity test inputs."""
         qubit = cirq.GridQubit(0, 0)
         a_sym, b_sym = sympy.symbols('a b')
         programs = util.convert_to_tensor([
@@ -345,17 +353,23 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
                          cirq.rz(1.3)(qubit)),
             cirq.Circuit(cirq.X(qubit)),
         ]])
-        symbol_names = tf.constant(['a', 'b'])
-        sv_f32 = tf.constant([[0.37, -0.61]], dtype=tf.float32)
-        weights = tf.constant([[1.5, -2.3, 0.7]], dtype=tf.float32)
+        return _FidelityTestInputs(
+            programs=programs,
+            symbol_names=tf.constant(['a', 'b']),
+            symbol_values=tf.constant([[0.37, -0.61]], dtype=tf.float32),
+            other_programs=other_programs,
+            weights=tf.constant([[1.5, -2.3, 0.7]], dtype=tf.float32),
+        )
+
+    def _reference_fidelity_grad(self, inputs):
+        """Returns eager float32 reference gradient for `inputs`."""
         with tf.GradientTape() as tape:
-            tape.watch(sv_f32)
-            fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
-                                       other_programs)
-            loss = tf.reduce_sum(weights * fid)
-        grad_ref = tape.gradient(loss, sv_f32)
-        return (programs, symbol_names, sv_f32, other_programs, weights,
-                grad_ref)
+            tape.watch(inputs.symbol_values)
+            fid = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                       inputs.symbol_values,
+                                       inputs.other_programs)
+            loss = tf.reduce_sum(inputs.weights * fid)
+        return tape.gradient(loss, inputs.symbol_values)
 
     def test_static_num_params(self):
         """Tests _static_num_params on known, partial, and unknown shapes."""
@@ -378,27 +392,28 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
 
     def test_gradient_persistent_tape_variable(self):
         """Tests persistent tapes with Tensor and @tf.function tf.Variable."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
         with tf.GradientTape(persistent=True) as tape:
-            tape.watch(sv_f32)
-            fid = fidelity_op.fidelity(programs, ['a', 'b'], sv_f32,
-                                       other_programs)
-            loss = tf.reduce_sum(weights * fid)
-        grad_tensor = tape.gradient(loss, sv_f32)
+            tape.watch(inputs.symbol_values)
+            fid = fidelity_op.fidelity(inputs.programs, ['a', 'b'],
+                                       inputs.symbol_values,
+                                       inputs.other_programs)
+            loss = tf.reduce_sum(inputs.weights * fid)
+        grad_tensor = tape.gradient(loss, inputs.symbol_values)
         del tape
         self.assertAllClose(grad_tensor, grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_tensor, tf.float32.as_numpy_dtype)
 
         @tf.function
         def fn_fidelity(x):
-            return fidelity_op.fidelity(programs, symbol_names, x,
-                                        other_programs)
+            return fidelity_op.fidelity(inputs.programs, inputs.symbol_names, x,
+                                        inputs.other_programs)
 
-        var_f32 = tf.Variable(sv_f32)
+        var_f32 = tf.Variable(inputs.symbol_values)
         with tf.GradientTape(persistent=True) as tape:
-            loss_var = tf.reduce_sum(weights * fn_fidelity(var_f32))
+            loss_var = tf.reduce_sum(inputs.weights * fn_fidelity(var_f32))
         grad_var = tape.gradient(loss_var, var_f32)
         del tape
         self.assertAllClose(grad_var, grad_ref, atol=1e-5)
@@ -406,25 +421,26 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
 
     def test_gradient_variable_snapshot_at_forward_time(self):
         """Tests eager float32 Variables are snapshotted at forward time."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
-        var_eager = tf.Variable(sv_f32)
+        var_eager = tf.Variable(inputs.symbol_values)
         with tf.GradientTape(persistent=True) as tape:
-            fid_eager = fidelity_op.fidelity(programs, symbol_names, var_eager,
-                                             other_programs)
+            fid_eager = fidelity_op.fidelity(inputs.programs,
+                                             inputs.symbol_names, var_eager,
+                                             inputs.other_programs)
         var_eager.assign([[0.91, 0.42]])
         for _ in range(2):
             grad_snap = tape.gradient(fid_eager,
                                       var_eager,
-                                      output_gradients=weights)
+                                      output_gradients=inputs.weights)
             self.assertAllClose(grad_snap, grad_ref, atol=1e-5)
         del tape
 
     def test_gradient_dynamic_shapes_cond_fallback(self):
         """Tests dynamic-shape @tf.function traces using tf.cond fallback."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
         @tf.function(input_signature=[
             tf.TensorSpec(shape=[None], dtype=tf.string),
@@ -436,41 +452,45 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
             with tf.GradientTape() as t:
                 t.watch(sv)
                 f = fidelity_op.fidelity(p, sn, sv, op)
-            return t.gradient(f, sv, output_gradients=weights)
+            return t.gradient(f, sv, output_gradients=inputs.weights)
 
-        grad_dyn = fn_dynamic(programs, symbol_names, sv_f32, other_programs)
+        grad_dyn = fn_dynamic(inputs.programs, inputs.symbol_names,
+                              inputs.symbol_values, inputs.other_programs)
         self.assertAllClose(grad_dyn, grad_ref, atol=1e-5)
 
         no_sym_p = util.convert_to_tensor(
             [cirq.Circuit(cirq.X(cirq.GridQubit(0, 0)))])
         grad_dyn_zero = fn_dynamic(no_sym_p, tf.constant([], dtype=tf.string),
                                    tf.zeros((1, 0), dtype=tf.float32),
-                                   other_programs)
+                                   inputs.other_programs)
         self.assertShapeEqual(np.zeros((1, 0)), grad_dyn_zero)
 
     def test_gradient_dynamic_cond_persistent_tape(self):
         """Tests tf.cond with unknown-rank Variable on a persistent tape."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
-        var_dyn = tf.Variable(sv_f32, shape=tf.TensorShape(None))
+        var_dyn = tf.Variable(inputs.symbol_values, shape=tf.TensorShape(None))
 
         @tf.function(input_signature=[
             tf.TensorSpec(shape=[None], dtype=tf.string),
         ])
         def fn_dynamic_var(sn):
-            return fidelity_op.fidelity(programs, sn, var_dyn, other_programs)
+            return fidelity_op.fidelity(inputs.programs, sn, var_dyn,
+                                        inputs.other_programs)
 
         with tf.GradientTape(persistent=True) as tape:
-            fid_dyn = fn_dynamic_var(symbol_names)
-        grad_dyn_var = tape.gradient(fid_dyn, var_dyn, output_gradients=weights)
+            fid_dyn = fn_dynamic_var(inputs.symbol_names)
+        grad_dyn_var = tape.gradient(fid_dyn,
+                                     var_dyn,
+                                     output_gradients=inputs.weights)
         del tape
         self.assertAllClose(grad_dyn_var, grad_ref, atol=1e-5)
 
     def test_gradient_unknown_rank_values(self):
         """Tests unknown-rank symbol_values with static symbol_names."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
         @tf.function(input_signature=[
             tf.TensorSpec(shape=None, dtype=tf.float32),
@@ -478,84 +498,174 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         def fn_unknown_rank(sv):
             with tf.GradientTape() as t:
                 t.watch(sv)
-                f = fidelity_op.fidelity(programs, symbol_names, sv,
-                                         other_programs)
-            return t.gradient(f, sv, output_gradients=weights)
+                f = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                         sv, inputs.other_programs)
+            return t.gradient(f, sv, output_gradients=inputs.weights)
 
-        grad_unknown = fn_unknown_rank(sv_f32)
+        grad_unknown = fn_unknown_rank(inputs.symbol_values)
         self.assertAllClose(grad_unknown, grad_ref, atol=1e-5)
 
     def test_gradient_output_gradients_dtype(self):
         """Tests non-float32 output_gradients are accepted and cast cleanly."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
         with tf.GradientTape() as tape:
-            tape.watch(sv_f32)
-            fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
-                                       other_programs)
+            tape.watch(inputs.symbol_values)
+            fid = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                       inputs.symbol_values,
+                                       inputs.other_programs)
         grad_og = tape.gradient(fid,
-                                sv_f32,
-                                output_gradients=tf.cast(weights, tf.float64))
+                                inputs.symbol_values,
+                                output_gradients=tf.cast(
+                                    inputs.weights, tf.float64))
         self.assertAllClose(grad_og, grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_og, tf.float32.as_numpy_dtype)
 
     def test_gradient_indexed_slices_upstream(self):
         """Tests sparse IndexedSlices upstream gradients densify once."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
-        gather_weights = tf.stack([weights[0], -0.5 * weights[0]])
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
+        gather_weights = tf.stack([inputs.weights[0], -0.5 * inputs.weights[0]])
 
         @tf.function
         def fn_gather(sv):
             with tf.GradientTape() as tape:
                 tape.watch(sv)
-                fid = fidelity_op.fidelity(programs, symbol_names, sv,
-                                           other_programs)
+                fid = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                           sv, inputs.other_programs)
                 loss = tf.reduce_sum(tf.gather(fid, [0, 0]) * gather_weights)
             return tape.gradient(loss, sv)
 
-        concrete = fn_gather.get_concrete_function(sv_f32)
+        concrete = fn_gather.get_concrete_function(inputs.symbol_values)
         densify_ops = [
             op for op in concrete.graph.get_operations()
             if op.type == 'UnsortedSegmentSum'
         ]
         self.assertEqual(len(densify_ops), 1)
-        self.assertAllClose(fn_gather(sv_f32), 0.5 * grad_ref, atol=1e-5)
+        self.assertAllClose(fn_gather(inputs.symbol_values),
+                            0.5 * grad_ref,
+                            atol=1e-5)
 
         sparse_dy = tf.IndexedSlices(values=tf.cast(gather_weights, tf.float64),
                                      indices=tf.constant([0, 0]),
                                      dense_shape=tf.constant([1, 3]))
         with tf.GradientTape() as tape:
-            tape.watch(sv_f32)
-            fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
-                                       other_programs)
-        grad_sparse = tape.gradient(fid, sv_f32, output_gradients=sparse_dy)
+            tape.watch(inputs.symbol_values)
+            fid = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                       inputs.symbol_values,
+                                       inputs.other_programs)
+        grad_sparse = tape.gradient(fid,
+                                    inputs.symbol_values,
+                                    output_gradients=sparse_dy)
         self.assertAllClose(grad_sparse, 0.5 * grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_sparse, tf.float32.as_numpy_dtype)
 
+    def test_gradient_single_other_fast_path_and_graph_ops(self):
+        """Tests single-target 1-call path, broadcast dy, and no EnsureShape."""
+        inputs = self._single_qubit_fidelity_inputs()
+        single_other = inputs.other_programs[:, :1]
+        single_weight = inputs.weights[:, :1]
+
+        @tf.function(input_signature=[
+            tf.TensorSpec(shape=[None], dtype=tf.string),
+            tf.TensorSpec(shape=[None, 2], dtype=tf.float32),
+            tf.TensorSpec(shape=[None, 1], dtype=tf.string),
+            tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
+        ])
+        def fn_single(p, sv, op, w):
+            with tf.GradientTape() as tape:
+                tape.watch(sv)
+                fid = fidelity_op.fidelity(p, inputs.symbol_names, sv, op)
+            return tape.gradient(fid, sv, output_gradients=w)
+
+        @tf.function(input_signature=[
+            tf.TensorSpec(shape=[None], dtype=tf.string),
+            tf.TensorSpec(shape=[None, 2], dtype=tf.float32),
+            tf.TensorSpec(shape=[None, None], dtype=tf.string),
+            tf.TensorSpec(shape=[None, None], dtype=tf.float32),
+        ])
+        def fn_general(p, sv, op, w):
+            with tf.GradientTape() as tape:
+                tape.watch(sv)
+                fid = fidelity_op.fidelity(p, inputs.symbol_names, sv, op)
+            return tape.gradient(fid, sv, output_gradients=w)
+
+        single_fn = fn_single.get_concrete_function()
+        general_fn = fn_general.get_concrete_function()
+        self.assertEqual(single_fn.structured_outputs.shape.as_list(),
+                         [None, 2])
+        self.assertEqual(general_fn.structured_outputs.shape.as_list(),
+                         [None, 2])
+        single_ops = [op.type for op in single_fn.graph.get_operations()]
+        general_ops = [op.type for op in general_fn.graph.get_operations()]
+        self.assertEqual(single_ops.count('TfqInnerProductGrad'), 1)
+        self.assertEqual(general_ops.count('TfqInnerProductGrad'), 2)
+        self.assertEqual(single_ops.count('EnsureShape'), 0)
+        self.assertEqual(general_ops.count('EnsureShape'), 0)
+
+        # Verify parity on batch_size=1 (ComputeLarge) and batch_size=2
+        # (ComputeSmall, including repeated symbol 'a').
+        self.assertAllClose(fn_single(inputs.programs, inputs.symbol_values,
+                                      single_other, single_weight),
+                            fn_general(inputs.programs, inputs.symbol_values,
+                                       single_other, single_weight),
+                            atol=1e-6)
+        qubit = cirq.GridQubit(0, 0)
+        a_sym, b_sym = sympy.symbols('a b')
+        rep_program = util.convert_to_tensor([
+            cirq.Circuit(cirq.H(qubit),
+                         cirq.Z(qubit)**a_sym,
+                         cirq.Y(qubit)**b_sym,
+                         cirq.Z(qubit)**a_sym)
+        ])
+        p2 = tf.concat([inputs.programs, rep_program], axis=0)
+        sv2 = tf.constant([[0.37, -0.61], [-0.25, 0.83]], dtype=tf.float32)
+        op2 = tf.concat([single_other, inputs.other_programs[:, 1:2]], axis=0)
+        w2_distinct = tf.constant([[1.5], [-2.3]], dtype=tf.float32)
+        self.assertAllClose(fn_single(p2, sv2, op2, w2_distinct),
+                            fn_general(p2, sv2, op2, w2_distinct),
+                            atol=1e-6)
+
+        # Verify scalar and unit-axis broadcastable output_gradients in eager
+        # and dynamic-batch @tf.function modes.
+        w2 = tf.constant([[2.0], [2.0]], dtype=tf.float32)
+        grad_ref_b2 = fn_general(p2, sv2, op2, w2)
+        unit_og = tf.constant([[2.0]], dtype=tf.float32)
+        self.assertAllClose(fn_single(p2, sv2, op2, unit_og),
+                            grad_ref_b2,
+                            atol=1e-6)
+        for og in (tf.constant(2.0, dtype=tf.float32), unit_og):
+            with tf.GradientTape() as tape:
+                tape.watch(sv2)
+                fid = fidelity_op.fidelity(p2, inputs.symbol_names, sv2, op2)
+            self.assertAllClose(tape.gradient(fid, sv2, output_gradients=og),
+                                grad_ref_b2,
+                                atol=1e-6)
+
     def test_gradient_matches_compute_gradient(self):
         """Tests numerical Jacobian parity via tf.test.compute_gradient."""
-        (programs, symbol_names, sv_f32, other_programs, _,
-         _) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
 
         theoretical, numerical = tf.test.compute_gradient(
-            lambda x: fidelity_op.fidelity(programs, symbol_names, x,
-                                           other_programs), [sv_f32])
+            lambda x: fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                           x, inputs.other_programs),
+            [inputs.symbol_values])
         self.assertAllClose(theoretical[0], numerical[0], atol=1e-3)
 
     def test_gradient_float64_inputs(self):
         """Tests float64 upstream ops and multi-consumer losses keep float64."""
-        (programs, symbol_names, _, other_programs, weights,
-         grad_ref) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
+        grad_ref = self._reference_fidelity_grad(inputs)
 
-        sv_f64 = tf.constant([[0.185, -0.305]], dtype=tf.float64)
+        sv_f64 = 0.5 * tf.cast(inputs.symbol_values, tf.float64)
         with tf.GradientTape() as tape:
             tape.watch(sv_f64)
-            fid64 = fidelity_op.fidelity(programs, symbol_names, 2.0 * sv_f64,
-                                         other_programs)
+            fid64 = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                         2.0 * sv_f64, inputs.other_programs)
             loss64 = tf.reduce_sum(
-                tf.cast(weights, tf.float64) * tf.cast(fid64, tf.float64))
+                tf.cast(inputs.weights, tf.float64) *
+                tf.cast(fid64, tf.float64))
             loss64 = loss64 + tf.reduce_sum(sv_f64)
         grad_f64 = tape.gradient(loss64, sv_f64)
         self.assertDTypeEqual(grad_f64, tf.float64.as_numpy_dtype)
@@ -563,17 +673,17 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
 
     def test_second_order_gradient_is_none(self):
         """Tests nested tapes see no second-order gradient."""
-        (programs, symbol_names, sv_f32, other_programs, weights,
-         _) = self._single_qubit_fidelity_inputs()
+        inputs = self._single_qubit_fidelity_inputs()
         with tf.GradientTape() as outer:
-            outer.watch(sv_f32)
+            outer.watch(inputs.symbol_values)
             with tf.GradientTape() as inner:
-                inner.watch(sv_f32)
-                fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
-                                           other_programs)
-                loss = tf.reduce_sum(weights * fid)
-            grad = inner.gradient(loss, sv_f32)
-        self.assertIsNone(outer.gradient(grad, sv_f32))
+                inner.watch(inputs.symbol_values)
+                fid = fidelity_op.fidelity(inputs.programs, inputs.symbol_names,
+                                           inputs.symbol_values,
+                                           inputs.other_programs)
+                loss = tf.reduce_sum(inputs.weights * fid)
+            grad = inner.gradient(loss, inputs.symbol_values)
+        self.assertIsNone(outer.gradient(grad, inputs.symbol_values))
 
     @parameterized.parameters([
         {
@@ -654,21 +764,50 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertShapeEqual(np.zeros((0, 2)), grad)
         self.assertDTypeEqual(grad, tf.float32.as_numpy_dtype)
 
+        @tf.function
+        def fn_empty_batch(sv):
+            with tf.GradientTape() as t:
+                t.watch(sv)
+                f = fidelity_op.fidelity(empty_circuit, sym_names, sv,
+                                         empty_others)
+            return t.gradient(f, sv)
+
+        empty_batch_ops = [
+            op.type for op in fn_empty_batch.get_concrete_function(
+                empty_sym_vals).graph.get_operations()
+        ]
+        self.assertEqual(empty_batch_ops.count('TfqInnerProductGrad'), 0)
+        self.assertEqual(empty_batch_ops.count('EnsureShape'), 0)
+
     def test_tf_gradient_zero_other_programs(self):
         """Tests fidelity gradient on a non-empty batch with zero others."""
         qubits = cirq.GridQubit.rect(1, 2)
         sym_names = tf.constant(['alpha', 'beta'])
         circuits, _ = util.random_symbol_circuit_resolver_batch(
             qubits, ['alpha', 'beta'], 2)
+        programs = util.convert_to_tensor(circuits)
         vals = tf.zeros((2, 2), dtype=tf.float32)
         zero_others = tf.raw_ops.Empty(shape=(2, 0), dtype=tf.string)
         with tf.GradientTape() as tape:
             tape.watch(vals)
-            out = fidelity_op.fidelity(util.convert_to_tensor(circuits),
-                                       sym_names, vals, zero_others)
+            out = fidelity_op.fidelity(programs, sym_names, vals, zero_others)
         grad = tape.gradient(out, vals)
         self.assertAllClose(grad, np.zeros((2, 2), dtype=np.float32))
         self.assertDTypeEqual(grad, tf.float32.as_numpy_dtype)
+
+        @tf.function
+        def fn_zero_others(sv):
+            with tf.GradientTape() as t:
+                t.watch(sv)
+                f = fidelity_op.fidelity(programs, sym_names, sv, zero_others)
+            return t.gradient(f, sv)
+
+        zero_other_ops = [
+            op.type for op in fn_zero_others.get_concrete_function(
+                vals).graph.get_operations()
+        ]
+        self.assertEqual(zero_other_ops.count('TfqInnerProductGrad'), 0)
+        self.assertEqual(zero_other_ops.count('EnsureShape'), 0)
 
 
 if __name__ == "__main__":
