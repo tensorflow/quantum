@@ -357,8 +357,8 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         return (programs, symbol_names, sv_f32, other_programs, weights,
                 grad_ref)
 
-    def test_tf_gradient_persistent_tape_and_variables(self):
-        """Tests persistent tapes and eager/graph float32 tf.Variable inputs."""
+    def test_gradient_persistent_tape_variable(self):
+        """Tests persistent tapes with Tensor and @tf.function tf.Variable."""
         (programs, symbol_names, sv_f32, other_programs, weights,
          grad_ref) = self._single_qubit_fidelity_inputs()
 
@@ -385,8 +385,11 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertAllClose(grad_var, grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_var, tf.float32.as_numpy_dtype)
 
-        # Verify eager float32 Variables are snapshotted at forward time and
-        # persistent tapes support multiple gradient calls.
+    def test_gradient_variable_snapshot_at_forward_time(self):
+        """Tests eager float32 Variables are snapshotted at forward time."""
+        (programs, symbol_names, sv_f32, other_programs, weights,
+         grad_ref) = self._single_qubit_fidelity_inputs()
+
         var_eager = tf.Variable(sv_f32)
         with tf.GradientTape(persistent=True) as tape:
             fid_eager = fidelity_op.fidelity(programs, symbol_names, var_eager,
@@ -399,7 +402,7 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
             self.assertAllClose(grad_snap, grad_ref, atol=1e-5)
         del tape
 
-    def test_tf_gradient_dynamic_shapes(self):
+    def test_gradient_dynamic_shapes_cond_fallback(self):
         """Tests dynamic-shape @tf.function traces using tf.cond fallback."""
         (programs, symbol_names, sv_f32, other_programs, weights,
          grad_ref) = self._single_qubit_fidelity_inputs()
@@ -426,13 +429,11 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
                                    other_programs)
         self.assertShapeEqual(np.zeros((1, 0)), grad_dyn_zero)
 
-    def test_tf_gradient_unknown_rank_shapes(self):
-        """Tests unknown-rank inputs on both tf.cond and static-symbol paths."""
+    def test_gradient_dynamic_cond_persistent_tape(self):
+        """Tests tf.cond with unknown-rank Variable on a persistent tape."""
         (programs, symbol_names, sv_f32, other_programs, weights,
          grad_ref) = self._single_qubit_fidelity_inputs()
 
-        # Verify the tf.cond fallback under an outer persistent tape with an
-        # unknown-rank Variable.
         var_dyn = tf.Variable(sv_f32, shape=tf.TensorShape(None))
 
         @tf.function(input_signature=[
@@ -447,7 +448,11 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         del tape
         self.assertAllClose(grad_dyn_var, grad_ref, atol=1e-5)
 
-        # Verify unknown-rank values take n_params from static symbol_names.
+    def test_gradient_unknown_rank_values(self):
+        """Tests unknown-rank symbol_values with static symbol_names."""
+        (programs, symbol_names, sv_f32, other_programs, weights,
+         grad_ref) = self._single_qubit_fidelity_inputs()
+
         @tf.function(input_signature=[
             tf.TensorSpec(shape=None, dtype=tf.float32),
         ])
@@ -461,12 +466,11 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         grad_unknown = fn_unknown_rank(sv_f32)
         self.assertAllClose(grad_unknown, grad_ref, atol=1e-5)
 
-    def test_tf_gradient_dtypes_and_compute_gradient(self):
-        """Tests output_gradients dtypes, float64 losses, and Jacobians."""
+    def test_gradient_output_gradients_dtype(self):
+        """Tests non-float32 output_gradients are accepted and cast cleanly."""
         (programs, symbol_names, sv_f32, other_programs, weights,
          grad_ref) = self._single_qubit_fidelity_inputs()
 
-        # Verify non-float32 output_gradients are accepted and cast cleanly.
         with tf.GradientTape() as tape:
             tape.watch(sv_f32)
             fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
@@ -477,13 +481,21 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertAllClose(grad_og, grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_og, tf.float32.as_numpy_dtype)
 
-        # Verify numerical Jacobian parity via tf.test.compute_gradient.
+    def test_gradient_matches_compute_gradient(self):
+        """Tests numerical Jacobian parity via tf.test.compute_gradient."""
+        (programs, symbol_names, sv_f32, other_programs, _,
+         _) = self._single_qubit_fidelity_inputs()
+
         theoretical, numerical = tf.test.compute_gradient(
             lambda x: fidelity_op.fidelity(programs, symbol_names, x,
                                            other_programs), [sv_f32])
         self.assertAllClose(theoretical[0], numerical[0], atol=1e-3)
 
-        # Verify float64 upstream ops and multi-consumer losses keep float64.
+    def test_gradient_float64_inputs(self):
+        """Tests float64 upstream ops and multi-consumer losses keep float64."""
+        (programs, symbol_names, _, other_programs, weights,
+         grad_ref) = self._single_qubit_fidelity_inputs()
+
         sv_f64 = tf.constant([[0.185, -0.305]], dtype=tf.float64)
         with tf.GradientTape() as tape:
             tape.watch(sv_f64)
