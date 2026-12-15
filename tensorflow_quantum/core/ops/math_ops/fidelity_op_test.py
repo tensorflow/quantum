@@ -500,6 +500,40 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertAllClose(grad_og, grad_ref, atol=1e-5)
         self.assertDTypeEqual(grad_og, tf.float32.as_numpy_dtype)
 
+    def test_gradient_indexed_slices_upstream(self):
+        """Tests sparse IndexedSlices upstream gradients densify once."""
+        (programs, symbol_names, sv_f32, other_programs, weights,
+         grad_ref) = self._single_qubit_fidelity_inputs()
+        gather_weights = tf.stack([weights[0], -0.5 * weights[0]])
+
+        @tf.function
+        def fn_gather(sv):
+            with tf.GradientTape() as tape:
+                tape.watch(sv)
+                fid = fidelity_op.fidelity(programs, symbol_names, sv,
+                                           other_programs)
+                loss = tf.reduce_sum(tf.gather(fid, [0, 0]) * gather_weights)
+            return tape.gradient(loss, sv)
+
+        concrete = fn_gather.get_concrete_function(sv_f32)
+        densify_ops = [
+            op for op in concrete.graph.get_operations()
+            if op.type == 'UnsortedSegmentSum'
+        ]
+        self.assertEqual(len(densify_ops), 1)
+        self.assertAllClose(fn_gather(sv_f32), 0.5 * grad_ref, atol=1e-5)
+
+        sparse_dy = tf.IndexedSlices(values=tf.cast(gather_weights, tf.float64),
+                                     indices=tf.constant([0, 0]),
+                                     dense_shape=tf.constant([1, 3]))
+        with tf.GradientTape() as tape:
+            tape.watch(sv_f32)
+            fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
+                                       other_programs)
+        grad_sparse = tape.gradient(fid, sv_f32, output_gradients=sparse_dy)
+        self.assertAllClose(grad_sparse, 0.5 * grad_ref, atol=1e-5)
+        self.assertDTypeEqual(grad_sparse, tf.float32.as_numpy_dtype)
+
     def test_gradient_matches_compute_gradient(self):
         """Tests numerical Jacobian parity via tf.test.compute_gradient."""
         (programs, symbol_names, sv_f32, other_programs, _,

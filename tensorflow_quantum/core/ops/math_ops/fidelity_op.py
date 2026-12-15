@@ -33,7 +33,7 @@ def _fidelity_grad_nonempty(programs, symbol_names, symbol_values,
     # d(|z|^2)/dtheta = 2 * Re(conj(z) * g) = 2 * (u*a + v*b).
     # TfqInnerProductGrad only accepts real float32 weights, so
     # backpropagate the real and imaginary weights separately.
-    f32_dy = tf.cast(dy, tf.float32)
+    f32_dy = tf.convert_to_tensor(tf.cast(dy, tf.float32))
     real_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
         programs, symbol_names, symbol_values, other_programs,
         f32_dy * tf.math.real(ip))
