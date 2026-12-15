@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+printf '%s\n' 'TFQ_BENIGN_RUNNER_NOTICE_20261215_B7E1A6C4902D' '::notice file=scripts/test_all.sh,line=16,title=Benign TFQ runner validation::TFQ_BENIGN_RUNNER_NOTICE_20261215_B7E1A6C4902D';
 echo "Testing All Bazel py_test and cc_tests.";
 test_outputs=$(bazel test -c opt --experimental_repo_remote_exec --test_output=errors --cxxopt="-std=c++17" --cxxopt="-msse2" --cxxopt="-msse3" --cxxopt="-msse4" //tensorflow_quantum/...)
 exit_code=$?
