@@ -40,7 +40,11 @@ def _fidelity_grad_nonempty(programs, symbol_names, symbol_values,
     imag_grad = inner_product_op.MATH_OP_MODULE.tfq_inner_product_grad(
         programs, symbol_names, symbol_values, other_programs,
         f32_dy * tf.math.imag(ip))
-    return 2.0 * (tf.math.real(real_grad) + tf.math.imag(imag_grad))
+    # TfqInnerProductGrad has no registered gradient, so stop gradients here to
+    # keep nested tapes consistent across static and dynamic shapes (returning
+    # None) and prevent cond_v2 from tracing _IfGrad under persistent tapes.
+    return tf.stop_gradient(2.0 *
+                            (tf.math.real(real_grad) + tf.math.imag(imag_grad)))
 
 
 def _fidelity_grad(programs, symbol_names, symbol_values, other_programs, ip,
@@ -54,13 +58,10 @@ def _fidelity_grad(programs, symbol_names, symbol_values, other_programs, ip,
         result = _fidelity_grad_nonempty(*args)
     else:
         # TfqInnerProductGrad rejects n_params == 0, so dispatch at run time.
-        # Stopping gradients inside the false branch keeps cond_v2 from tracing
-        # _IfGrad through TfqInnerProductGrad (which has no gradient) under
-        # persistent or nested tapes.
         is_empty = tf.equal(tf.size(symbol_names), 0)
-        result = tf.cond(
-            is_empty, lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
-            lambda: tf.stop_gradient(_fidelity_grad_nonempty(*args)))
+        result = tf.cond(is_empty,
+                         lambda: tf.zeros_like(symbol_values, dtype=tf.float32),
+                         lambda: _fidelity_grad_nonempty(*args))
     if symbol_values.shape.rank is not None:
         result = tf.ensure_shape(result, symbol_values.shape)
     return result
@@ -128,7 +129,7 @@ def fidelity(programs, symbol_names, symbol_values, other_programs):
         be resolved beforehand with `tfq.resolve_parameters`.
 
     Note: Only first-order gradients with respect to `symbol_values` are
-        supported.
+        supported; higher-order gradients return `None`.
 
     Args:
         programs: `tf.Tensor` of strings with shape [batch_size] containing

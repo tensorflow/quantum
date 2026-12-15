@@ -527,6 +527,20 @@ class FidelityTest(tf.test.TestCase, parameterized.TestCase):
         self.assertDTypeEqual(grad_f64, tf.float64.as_numpy_dtype)
         self.assertAllClose(grad_f64, 2.0 * grad_ref.numpy() + 1.0, atol=1e-4)
 
+    def test_second_order_gradient_is_none(self):
+        """Tests nested tapes see no second-order gradient."""
+        (programs, symbol_names, sv_f32, other_programs, weights,
+         _) = self._single_qubit_fidelity_inputs()
+        with tf.GradientTape() as outer:
+            outer.watch(sv_f32)
+            with tf.GradientTape() as inner:
+                inner.watch(sv_f32)
+                fid = fidelity_op.fidelity(programs, symbol_names, sv_f32,
+                                           other_programs)
+                loss = tf.reduce_sum(weights * fid)
+            grad = inner.gradient(loss, sv_f32)
+        self.assertIsNone(outer.gradient(grad, sv_f32))
+
     @parameterized.parameters([
         {
             'n_qubits': 5,
