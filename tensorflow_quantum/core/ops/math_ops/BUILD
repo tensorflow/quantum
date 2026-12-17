@@ -140,6 +140,18 @@ py_test(
     ],
 )
 
+py_test(
+    name = "inner_product_grad_test_4threads",
+    srcs = ["inner_product_grad_test.py"],
+    args = ["InnerProductGradComputeSmallTest"],
+    env = {"TF_NUM_INTRAOP_THREADS": "4"},
+    main = "inner_product_grad_test.py",
+    deps = [
+        ":inner_product_op_py",
+        "//tensorflow_quantum/python:util",
+    ],
+)
+
 py_library(
     name = "simulate_mps_py",
     srcs = ["simulate_mps.py"],

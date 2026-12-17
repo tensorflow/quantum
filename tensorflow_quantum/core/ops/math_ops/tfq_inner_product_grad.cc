@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -351,15 +352,74 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
     using Simulator = qsim::Simulator<const qsim::SequentialFor&>;
     using StateSpace = Simulator::StateSpace;
 
-    const int output_dim_internal_size = other_fused_circuits[0].size();
-    const int num_params = output_tensor->dimension(1);
-    std::vector<absl::Mutex> locks(fused_circuits.size());
+    const int64_t output_dim_internal_size = other_fused_circuits[0].size();
+    const int64_t num_params = output_tensor->dimension(1);
+    const int64_t total_items =
+        static_cast<int64_t>(fused_circuits.size()) * output_dim_internal_size;
+
+    // Batch row b owns work items [b * M, (b + 1) * M), where M is
+    // output_dim_internal_size. ParallelFor hands each DoWork call a disjoint
+    // contiguous range [start, end), so a row is shared across calls only if it
+    // straddles start or end (at most two rows per call). Rows covered
+    // completely are updated in place without locking; straddling rows are
+    // accumulated sparsely into a call-local buffer and flushed once under
+    // shared_row_lock.
+    absl::Mutex shared_row_lock;
 
     auto DoWork = [&](int64_t start, int64_t end) {
+      if (start >= end || output_dim_internal_size <= 0) {
+        return;
+      }
+
       int64_t old_batch_index = -2;
       int64_t cur_batch_index = -1;
       uint64_t largest_nq = 1;
       int64_t cur_internal_index;
+
+      // Row b is solely owned by this call iff
+      // ceil(start / M) <= b < floor(end / M).
+      const int64_t owned_rows_begin =
+          start == 0 ? 0 : (start - 1) / output_dim_internal_size + 1;
+      const int64_t owned_rows_end = end / output_dim_internal_size;
+
+      bool row_is_shared = false;
+      std::complex<float>* grad_row = nullptr;
+      // Lazily allocated on the first gradient write to a shared row.
+      std::vector<std::complex<float>> partial_grad;
+      std::vector<uint8_t> is_touched;
+      std::vector<int> touched;
+      auto add_grad = [&](int loc, std::complex<float> grad) {
+        if (!row_is_shared) {
+          grad_row[loc] += grad;
+          return;
+        }
+        if (partial_grad.empty()) {
+          partial_grad.assign(num_params, std::complex<float>(0.0f, 0.0f));
+          is_touched.assign(num_params, 0);
+        }
+        if (!is_touched[loc]) {
+          is_touched[loc] = 1;
+          touched.push_back(loc);
+        }
+        partial_grad[loc] += grad;
+      };
+      auto flush_partial_grad = [&](int64_t row) {
+        if (touched.empty()) {
+          return;
+        }
+        {
+          absl::MutexLock lock(&shared_row_lock);
+          std::complex<float>* const out_row = &(*output_tensor)(row, 0);
+          for (const int loc : touched) {
+            out_row[loc] += partial_grad[loc];
+          }
+        }
+        for (const int loc : touched) {
+          partial_grad[loc] = std::complex<float>(0.0f, 0.0f);
+          is_touched[loc] = 0;
+        }
+        touched.clear();
+      };
 
       Simulator sim = Simulator(tfq_for);
       StateSpace ss = StateSpace(tfq_for);
@@ -374,6 +434,14 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
         const uint64_t nq = num_qubits[cur_batch_index];
 
         if (cur_batch_index != old_batch_index) {
+          if (row_is_shared) {
+            flush_partial_grad(old_batch_index);
+          }
+          row_is_shared = cur_batch_index < owned_rows_begin ||
+                          cur_batch_index >= owned_rows_end;
+          grad_row =
+              row_is_shared ? nullptr : &(*output_tensor)(cur_batch_index, 0);
+
           // We've run into a new state vector we must compute.
           // Only compute a new state vector when we have to.
           if (nq > largest_nq) {
@@ -401,9 +469,6 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
         }
         // now sv is |psi>, scratch is |phi>
         // Start adjoint differentiation.
-        // Accumulate gradients into a thread-local vector for this item to
-        // avoid fine-grained lock contention during inner product calculation.
-        std::vector<std::complex<float>> local_grad(num_params, {0.0f, 0.0f});
         ss.Copy(sv, sv_adj);
         for (int l = partial_fused_circuits[cur_batch_index].size() - 1; l >= 0;
              l--) {
@@ -461,27 +526,25 @@ class TfqInnerProductGradOp : public tensorflow::OpKernel {
             // parameter-shift we need to apply a single `gradient_gate`
             // per a symbol.
             std::complex<double> result = ss.InnerProduct(scratch2, scratch);
-            local_grad[loc] +=
-                (downstream_grads[cur_batch_index][cur_internal_index] *
-                 std::complex<float>(static_cast<float>(result.real()),
-                                     static_cast<float>(result.imag())));
+            add_grad(
+                loc,
+                downstream_grads[cur_batch_index][cur_internal_index] *
+                    std::complex<float>(static_cast<float>(result.real()),
+                                        static_cast<float>(result.imag())));
           }
           ApplyGateDagger(sim, cur_gate, scratch);
         }
-        {
-          absl::MutexLock lock_guard(&locks[cur_batch_index]);
-          for (int loc = 0; loc < num_params; loc++) {
-            (*output_tensor)(cur_batch_index, loc) += local_grad[loc];
-          }
-        }
         old_batch_index = cur_batch_index;
+      }
+      if (row_is_shared) {
+        flush_partial_grad(old_batch_index);
       }
     };
 
     const int64_t num_cycles =
         200 * (int64_t(1) << static_cast<int64_t>(max_num_qubits));
     context->device()->tensorflow_cpu_worker_threads()->workers->ParallelFor(
-        fused_circuits.size() * output_dim_internal_size, num_cycles, DoWork);
+        total_items, num_cycles, DoWork);
   }
 };
 
