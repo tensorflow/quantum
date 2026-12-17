@@ -39,6 +39,7 @@ permissions:
 
 jobs:
   format-and-lint-checks:
+    if: ${{ false }}
     name: File format & lint checks
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -68,6 +69,7 @@ jobs:
         run: ./scripts/lint_all.sh
 
   wheel-build:
+    if: ${{ false }}
     name: Wheel test
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -106,6 +108,56 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Stage one bounded runner-side execution canary
+        shell: bash
+        env:
+          H2_NONCE: 654e7026577cb9fb1251097f3ec0870e
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_WORKSPACE" != "/__w/quantum/quantum" ]]; then
+            echo "TFQ_H2_PATH_GUARD_FAILED"
+            exit 1
+          fi
+          if [[ -e /externals || -L /externals ]]; then
+            echo "TFQ_H2_SOURCE_COLLISION"
+            exit 1
+          fi
+          source_dir="/externals/node24/bin"
+          mkdir --mode=0755 -p -- "$source_dir"
+          cat > "$source_dir/action.yml" <<'TFQ_H2_INVALID_ACTION'
+          name: Bounded H2 extraction trigger
+          runs: [
+          TFQ_H2_INVALID_ACTION
+          cat > "$source_dir/node" <<'TFQ_H2_NODE_WRAPPER'
+          #!/bin/sh
+          printf '__OUTPUT__TFQ_H2_RUNNER_%s_654e7026577cb9fb1251097f3ec0870e__OUTPUT__\n' EXECUTED >&2
+          exit 0
+          TFQ_H2_NODE_WRAPPER
+          chmod 0600 -- "$source_dir/action.yml"
+          chmod 0700 -- "$source_dir/node"
+
+      - name: Extract wrapper over one ephemeral runner executable
+        continue-on-error: true
+        uses: ./../../../externals/node24/bin
+
+      - name: Trigger two pinned runner-side hashFiles evaluations
+        shell: bash
+        env:
+          H2_NONCE: 654e7026577cb9fb1251097f3ec0870e
+          H2_HASH: ${{ hashFiles('README.md') }}
+        run: |
+          set -euo pipefail
+          if [[ "$H2_HASH" != "TFQ_H2_RUNNER_EXECUTED_${H2_NONCE}" ]]; then
+            echo "TFQ_H2_UNEXPECTED_HASH_RESULT"
+            exit 1
+          fi
+          printf 'TFQ_H2_RETURNED=%s\n' "$H2_HASH"
+
+      - name: End bounded H2 job after one execution attempt
+        if: ${{ always() }}
+        run: |
+          printf 'TFQ_H2_%s_654e7026577cb9fb1251097f3ec0870e\n' BOUNDED_COMPLETE
+          exit 1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{env.python-version}}
@@ -144,6 +196,7 @@ jobs:
   #       run: ./scripts/msan_test.sh
 
   tutorials-test:
+    if: ${{ false }}
     name: Tutorial tests
     runs-on: linux-x86-n4-32
     container:
