@@ -94,7 +94,7 @@ jobs:
     name: Library tests
     runs-on: linux-x86-n4-32
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-82c7ac59ba4b
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-5accc8d60171@sha256:63247910d59b928e08673b864e0d233b1a78f9f9a789ce0b9dcd5a74a3e7eb71
     timeout-minutes: 60
     steps:
       - name: Adjust the ml-build runner to our needs
@@ -147,7 +147,7 @@ jobs:
     name: Tutorial tests
     runs-on: linux-x86-n4-32
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-82c7ac59ba4b
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-5accc8d60171@sha256:63247910d59b928e08673b864e0d233b1a78f9f9a789ce0b9dcd5a74a3e7eb71
     timeout-minutes: 60
     steps:
       - name: Adjust the ml-build runner to our needs
