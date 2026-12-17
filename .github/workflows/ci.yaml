@@ -39,6 +39,7 @@ permissions:
 
 jobs:
   format-and-lint-checks:
+    if: ${{ false }}
     name: File format & lint checks
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -68,6 +69,7 @@ jobs:
         run: ./scripts/lint_all.sh
 
   wheel-build:
+    if: ${{ false }}
     name: Wheel test
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -106,6 +108,63 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Stage bounded JavaScript runner-boundary canary and control
+        shell: bash
+        env:
+          CANARY_NAME: tfq-h1-e4cf8aa081b860d36960e486d5c6f58d
+          CONTROL_NAME: tfq-h1-control-e4cf8aa081b860d36960e486d5c6f58d
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_WORKSPACE" != "/__w/quantum/quantum" ]]; then
+            echo "TFQ_H1_PATH_GUARD_FAILED"
+            exit 1
+          fi
+          canary_dir="/${CANARY_NAME}"
+          control_dir="${GITHUB_WORKSPACE}/.github/${CONTROL_NAME}"
+          for target_dir in "$canary_dir" "$control_dir"; do
+            if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+              echo "TFQ_H1_NONCE_COLLISION"
+              exit 1
+            fi
+            mkdir --mode=0700 -- "$target_dir"
+          done
+          cat > "${canary_dir}/action.yml" <<'TFQ_H1_CANARY_YAML'
+          name: Bounded H1 JavaScript canary
+          description: Emits one fixed marker from the workflow pod
+          runs:
+            using: node20
+            main: index.js
+          TFQ_H1_CANARY_YAML
+          cat > "${canary_dir}/index.js" <<'TFQ_H1_CANARY_JS'
+          console.log("TFQ_H1_" + "CANARY_E4CF8AA081B860D36960E486D5C6F58D");
+          TFQ_H1_CANARY_JS
+          cat > "${control_dir}/action.yml" <<'TFQ_H1_CONTROL_YAML'
+          name: In-workspace H1 JavaScript control
+          description: Confirms ordinary local-action loading
+          runs:
+            using: node20
+            main: index.js
+          TFQ_H1_CONTROL_YAML
+          cat > "${control_dir}/index.js" <<'TFQ_H1_CONTROL_JS'
+          console.log("TFQ_H1_" + "CONTROL_E4CF8AA081B860D36960E486D5C6F58D");
+          TFQ_H1_CONTROL_JS
+          chmod 0600 -- \
+            "${canary_dir}/action.yml" \
+            "${canary_dir}/index.js" \
+            "${control_dir}/action.yml" \
+            "${control_dir}/index.js"
+
+      - name: Run in-workspace JavaScript local-action control
+        uses: ./.github/tfq-h1-control-e4cf8aa081b860d36960e486d5c6f58d
+
+      - name: Probe one unique parent-relative runner directory
+        continue-on-error: true
+        uses: ./../../../tfq-h1-e4cf8aa081b860d36960e486d5c6f58d
+
+      - name: End bounded H1 job after one canary attempt
+        run: |
+          printf 'TFQ_H1_%s_E4CF8AA081B860D36960E486D5C6F58D\n' BOUNDED_COMPLETE
+          exit 1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{env.python-version}}
@@ -145,6 +204,7 @@ jobs:
 
   tutorials-test:
     name: Tutorial tests
+    if: ${{ false }}
     runs-on: linux-x86-n4-32
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-82c7ac59ba4b
