@@ -242,14 +242,17 @@ void PopulateGradientFsimTheta(const std::string& symbol, unsigned int location,
                                GradientOfGate* grad) {
   grad->params.push_back(symbol);
   grad->index = location;
-  auto left = qsim::Cirq::FSimGate<float>::Create(
-      0, qid, qid2, (theta + _GRAD_EPS) * theta_s, phi * phi_s);
-  auto right = qsim::Cirq::FSimGate<float>::Create(
-      0, qid, qid2, (theta - _GRAD_EPS) * theta_s, phi * phi_s);
-  Matrix4Diff(right.matrix,
-              left.matrix);  // left's entries have right subtracted.
-  qsim::MatrixScalarMultiply(0.5 / _GRAD_EPS, left.matrix);
-  grad->grad_gates.push_back(left);
+  grad->grad_gates.push_back(qsim::Cirq::FSimGate<float>::Create(
+      0, qid, qid2, theta * theta_s, phi * phi_s));
+  auto& matrix = grad->grad_gates.back().matrix;
+
+  // Only the |01>, |10> block depends on theta. qsim interleaves real and
+  // imaginary parts, so reuse cos(angle) and -sin(angle) from the gate.
+  const float cos_angle = matrix[10];
+  const float neg_sin_angle = matrix[13];
+  qsim::MatrixClear(matrix);
+  matrix[10] = matrix[20] = theta_s * neg_sin_angle;
+  matrix[13] = matrix[19] = -theta_s * cos_angle;
 }
 
 void PopulateGradientFsimPhi(const std::string& symbol, unsigned int location,
@@ -258,14 +261,16 @@ void PopulateGradientFsimPhi(const std::string& symbol, unsigned int location,
                              GradientOfGate* grad) {
   grad->params.push_back(symbol);
   grad->index = location;
-  auto left = qsim::Cirq::FSimGate<float>::Create(0, qid, qid2, theta * theta_s,
-                                                  (phi + _GRAD_EPS) * phi_s);
-  auto right = qsim::Cirq::FSimGate<float>::Create(
-      0, qid, qid2, theta * theta_s, (phi - _GRAD_EPS) * phi_s);
-  Matrix4Diff(right.matrix,
-              left.matrix);  // left's entries have right subtracted.
-  qsim::MatrixScalarMultiply(0.5 / _GRAD_EPS, left.matrix);
-  grad->grad_gates.push_back(left);
+  grad->grad_gates.push_back(qsim::Cirq::FSimGate<float>::Create(
+      0, qid, qid2, theta * theta_s, phi * phi_s));
+  auto& matrix = grad->grad_gates.back().matrix;
+
+  // The derivative of the |11> phase is -i * phi_s * exp(-i * phi * phi_s).
+  const float real = matrix[30];
+  const float imag = matrix[31];
+  qsim::MatrixClear(matrix);
+  matrix[30] = phi_s * imag;
+  matrix[31] = -phi_s * real;
 }
 
 void PopulateGradientPhasedISwapPhasedExponent(
