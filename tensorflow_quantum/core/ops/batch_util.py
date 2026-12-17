@@ -299,8 +299,9 @@ def batch_calculate_sampled_expectation(circuits, param_resolvers, ops,
     will be equal to the expectation value of `ops[i][j]` on `circuits[i]` with
     `param_resolvers[i]` used to resolve any symbols in `circuits[i]`.
     Expectation estimations will be carried out using the sampler object.
-    Expectations for ops[i][j] are estimated by drawing n_samples[i][j]
-    samples.
+    Expectations for `ops[i][j]` are estimated by drawing `n_samples[i][j]`
+    independent samples per non-identity Pauli term, even when operators or
+    terms commute.
 
     Args:
         circuits: Python `list` of `cirq.Circuit`s.

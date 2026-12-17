@@ -79,7 +79,9 @@ class NoisyPQC(tf.keras.layers.Layer):
     monte-carlo trajectory simulations and analytic expectation calculation.
     To emulate the process used when sampling from a truly noisy device, we
     set `sampled_based=True` to estimate the expectation value via noisy
-    bitstring sampling.
+    bitstring sampling. Each trajectory is reused across `operators`, with
+    one independent shot drawn per operator and non-identity Pauli term
+    (even when operators or terms commute).
 
 
     >>> measurement = [cirq.X(q), cirq.Y(q), cirq.Z(q)]
@@ -159,9 +161,9 @@ class NoisyPQC(tf.keras.layers.Layer):
             used as observables at the end of the model circuit.
         repetitions: Python `int` indicating how many trajectories to use
             when estimating expectation values.
-        sample_based: Python `bool` indicating whether to use sampling to
-            estimate expectations or analytic calculations with each
-            trajectory.
+        sample_based: Python `bool` indicating whether each trajectory uses
+            sampling (one independent shot per operator and non-identity
+            Pauli term, even when they commute) or analytic calculations.
         differentiator: Optional `tfq.differentiator` object to specify how
             gradients of `model_circuit` should be calculated.
         initializer: Optional `tf.keras.initializer` object to specify how the

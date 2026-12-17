@@ -56,7 +56,9 @@ class ControlledPQC(tf.keras.layers.Layer):
     circuits do not contain any `sympy.Symbols` themselves (This can be
     supported with advanced usage of the `tfq.layers.Expectation` layer). Just
     like `PQC` it is possible to specify multiple readout operations and
-    switch to sample based expectation calculation:
+    switch to sample based expectation calculation (each operator and
+    non-identity Pauli term is sampled independently with `repetitions`
+    shots, even when operators or terms commute):
 
 
     >>> bit = cirq.GridQubit(0, 0)
@@ -143,8 +145,9 @@ class ControlledPQC(tf.keras.layers.Layer):
             used as the model which will be fed quantum data inputs.
         operators: `cirq.PauliSum` or Python `list` of `cirq.PauliSum` objects
             used as observables at the end of the model circuit.
-        repetitions: Optional Python `int` indicating how many samples to use
-            when estimating expectation values. If `None` analytic expectation
+        repetitions: Optional Python `int` indicating how many independent
+            samples to draw per non-identity Pauli term of each operator (even
+            when operators or terms commute). If `None` analytic expectation
             calculation is used.
         backend: Optional Backend to use to simulate states. Defaults to
             the noiseless TensorFlow simulator, however users may also

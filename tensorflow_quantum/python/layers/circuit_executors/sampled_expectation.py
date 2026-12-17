@@ -34,6 +34,17 @@ class SampledExpectation(tf.keras.layers.Layer):
     values of observables computed using measurement results sampled from
     the input circuit.
 
+    Each operator in `operators`, and each non-identity Pauli term within a
+    `cirq.PauliSum`, is estimated from independent measurement shots
+    (`repetitions` shots per term), even when operators or terms commute.
+    This keeps behavior consistent with non-commuting observables, so with
+    `repetitions=1`, `Z(q0)` and `Z(q1)` need not multiply to
+    `Z(q0) * Z(q1)` (with `backend='noisy'`, noise trajectories are shared
+    across operators, but per-trajectory measurement shots are still drawn
+    independently per term). To evaluate commuting observables from shared
+    shots, sample bitstrings with `tfq.layers.Sample` (after any needed
+    basis rotations).
+
 
     First define a simple helper function for generating a parametrized
     quantum circuit that we will use throughout:
@@ -274,8 +285,11 @@ class SampledExpectation(tf.keras.layers.Layer):
             `inputs`, `symbol_names`, `symbol_values`:
                 see `input_checks.expand_circuits`
             `operators`: see `input_checks.expand_operators`
-            `repetitions`: a Python `int` or a pre-converted
-                `tf.Tensor` containing a single `int` entry.
+            `repetitions`: a positive Python `int`; a 1D (`[n_ops]`) or 2D
+                (`[batch_size, n_ops]`) `list`, `tuple`, or `np.ndarray` of
+                positive `int`s; or a 2D `int32` `tf.Tensor` of shape
+                `[batch_size, n_ops]`, giving the number of independent
+                samples drawn per non-identity Pauli term.
 
         Output shape:
             `tf.Tensor` with shape [batch_size, n_ops] that holds the

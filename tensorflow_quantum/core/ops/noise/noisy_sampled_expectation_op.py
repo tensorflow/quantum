@@ -30,7 +30,9 @@ def sampled_expectation(programs, symbol_names, symbol_values, pauli_sums,
     during simulation. This simulation is repeated `num_samples` times and
     bitstring based expectation calculations with the given `pauli_sums` are
     calculated after each run. Once all the runs are finished, these quantities
-    are averaged together.
+    are averaged together. Each trajectory is reused across `pauli_sums`,
+    with one independent measurement shot drawn per operator and non-identity
+    Pauli term, even when operators or terms commute.
 
 
     >>> # Prepare some inputs.
